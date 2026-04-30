@@ -1,0 +1,39 @@
+# Implementation Plan: Implementar estándares de calidad ML
+
+Este plan sigue el flujo de trabajo de TDD con una meta de cobertura del 100%.
+
+## Fase 1: Validación y Reproducibilidad
+
+### Tarea 1: Esquemas de Validación de Datos
+- [ ] **Task: Implementar validación Pydantic para ingesta de datos**
+    - [ ] Escribir tests que validen el rechazo de CSVs con columnas faltantes o tipos incorrectos.
+    - [ ] Implementar modelos Pydantic para `Tasa TAB` y `Variables Exógenas`.
+    - [ ] Integrar validación en `backend/data/ingestion.py`.
+    - [ ] Verificar cobertura del 100% en el módulo de validación.
+
+### Tarea 2: Control de Semillas Aleatorias
+- [ ] **Task: Centralizar gestión de semillas para reproducibilidad**
+    - [ ] Escribir tests que verifiquen que dos llamadas consecutivas a generadores aleatorios producen el mismo resultado tras fijar la semilla.
+    - [ ] Crear módulo `backend/utils/reproducibility.py` que fije semillas para `random`, `numpy`, `tensorflow` y `torch`.
+    - [ ] Invocación de la semilla global al inicio de `execute_pipeline` en `backend/main.py`.
+    - [ ] Verificar cobertura del 100%.
+
+- [ ] **Task: Conductor - User Manual Verification 'Fase 1: Validación y Reproducibilidad' (Protocol in workflow.md)**
+
+## Fase 2: Versionado y Rendimiento
+
+### Tarea 3: Registro de Métricas y Parámetros
+- [ ] **Task: Implementar sistema de logging de torneos AutoML**
+    - [ ] Escribir tests para la persistencia de resultados del torneo.
+    - [ ] Modificar `backend/automl/orchestrator.py` para guardar un log JSON por cada ejecución con: `timestamp`, `model_name`, `params`, `metrics (MAE, RMSE)`.
+    - [ ] Asegurar que el frontend pueda consultar este historial si es necesario.
+    - [ ] Verificar cobertura del 100%.
+
+### Tarea 4: Límites de Tiempo (Timeouts)
+- [ ] **Task: Implementar control de tiempo en el torneo competitivo**
+    - [ ] Escribir tests que verifiquen la interrupción de un entrenamiento si supera el límite de tiempo.
+    - [ ] Añadir configuración de `timeout` en el orquestador de AutoML.
+    - [ ] Integrar lógica de cancelación en los loops de entrenamiento de modelos pesados (Deep Learning).
+    - [ ] Verificar cobertura del 100%.
+
+- [ ] **Task: Conductor - User Manual Verification 'Fase 2: Versionado y Rendimiento' (Protocol in workflow.md)**
