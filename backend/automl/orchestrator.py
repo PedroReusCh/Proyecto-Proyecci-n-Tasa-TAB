@@ -45,11 +45,12 @@ def log_tournament_results(winner_name: str, winner_metrics: dict, params: dict,
     except Exception as e:
         print(f"Error escribiendo el log del torneo: {e}")
 
-def run_automl_tournament(df_engineered: pd.DataFrame) -> dict:
+def run_automl_tournament(df_engineered: pd.DataFrame, timeout: int = 300) -> dict:
     """
     Toma el dataframe final limpio con features.
     Divide en Train/Test y lanza a competir paralela/secuencialmente a todos los modelos.
     Retorna los resultados y métricas del modelo ganador.
+    El parámetro timeout (segundos) limita el tiempo de entrenamiento de modelos pesados.
     """
     # Hacer split temporal (ejemplo: aguantar los últimos 30 días para test)
     split_index = len(df_engineered) - 30
@@ -74,24 +75,25 @@ def run_automl_tournament(df_engineered: pd.DataFrame) -> dict:
     if 'error' not in res_hw: results.append(res_hw)
         
     print("[AutoML] Entrenando XGBoost con hiper-optimización Optuna (10 iteraciones)...")
-    res_xgb = train_xgboost(df_train, df_test)
+    res_xgb = train_xgboost(df_train, df_test, timeout=timeout)
     if 'error' not in res_xgb: results.append(res_xgb)
         
     print("[AutoML] Entrenando LightGBM con hiper-optimización Optuna (10 iteraciones)...")
-    res_lgbm = train_lightgbm(df_train, df_test)
+    res_lgbm = train_lightgbm(df_train, df_test, timeout=timeout)
     if 'error' not in res_lgbm: results.append(res_lgbm)
         
     print("[AutoML] Entrenando N-BEATS (NeuralForecast State of The Art)...")
-    res_nbeats = train_nbeats(df_train, df_test)
+    res_nbeats = train_nbeats(df_train, df_test) # N-BEATS no soporta timeout directo fácil aquí, usa max_steps
     if 'error' not in res_nbeats: results.append(res_nbeats)
         
     print("[AutoML] Entrenando LSTM Keras (TensorFlow)...")
-    res_keras = train_lstm_keras(df_train, df_test)
+    res_keras = train_lstm_keras(df_train, df_test, timeout=timeout)
     if 'error' not in res_keras: results.append(res_keras)
         
     print("[AutoML] Entrenando LSTM Puro (PyTorch)...")
-    res_torch = train_lstm_torch(df_train, df_test)
+    res_torch = train_lstm_torch(df_train, df_test, timeout=timeout)
     if 'error' not in res_torch: results.append(res_torch)
+
         
     # Ordenar resultados por MAE (Error Medio Absoluto, menos es mejor)
     results = sorted(results, key=lambda x: x['mae'])

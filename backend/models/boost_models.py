@@ -10,7 +10,7 @@ import warnings
 # Apagar logs innecesarios de optuna para no ensuciar la consola
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
-def _optimize_xgboost(X_train, y_train, X_val, y_val, n_trials=10):
+def _optimize_xgboost(X_train, y_train, X_val, y_val, n_trials=10, timeout=None):
     """Busca el hiper-parametro optimo para XGBoost."""
     def objective(trial):
         params = {
@@ -30,10 +30,10 @@ def _optimize_xgboost(X_train, y_train, X_val, y_val, n_trials=10):
         return mae
         
     study = optuna.create_study(direction='minimize')
-    study.optimize(objective, n_trials=n_trials)
+    study.optimize(objective, n_trials=n_trials, timeout=timeout)
     return study.best_params
 
-def train_xgboost(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB') -> dict:
+def train_xgboost(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', timeout: int = None) -> dict:
     try:
         # Hacer un mini-split de validacion del train para Optuna (ultimos 15 dias del set de prueba)
         val_size = 15
@@ -45,7 +45,7 @@ def train_xgboost(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str
         X_v = val_sub.drop(columns=[target_col]).values
         y_v = val_sub[target_col].values
         
-        best_params = _optimize_xgboost(X_t, y_t, X_v, y_v, n_trials=10)
+        best_params = _optimize_xgboost(X_t, y_t, X_v, y_v, n_trials=10, timeout=timeout)
         print(f" [Optuna XGBoost] Mejores pars encontrados: {best_params}")
         
         # Re-entrenar con todos los datos y los parametros ideales
@@ -72,7 +72,7 @@ def train_xgboost(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str
     except Exception as e:
         return {'model_name': 'XGBoost (Optuna)', 'error': str(e)}
 
-def _optimize_lightgbm(X_train, y_train, X_val, y_val, n_trials=10):
+def _optimize_lightgbm(X_train, y_train, X_val, y_val, n_trials=10, timeout=None):
     """Busca el hiper-parametro optimo para LightGBM."""
     def objective(trial):
         params = {
@@ -95,10 +95,10 @@ def _optimize_lightgbm(X_train, y_train, X_val, y_val, n_trials=10):
         return mae
         
     study = optuna.create_study(direction='minimize')
-    study.optimize(objective, n_trials=n_trials)
+    study.optimize(objective, n_trials=n_trials, timeout=timeout)
     return study.best_params
 
-def train_lightgbm(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB') -> dict:
+def train_lightgbm(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', timeout: int = None) -> dict:
     try:
         val_size = 15
         train_sub = df_train.iloc[:-val_size]
@@ -109,7 +109,7 @@ def train_lightgbm(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: st
         X_v = val_sub.drop(columns=[target_col]).values
         y_v = val_sub[target_col].values
         
-        best_params = _optimize_lightgbm(X_t, y_t, X_v, y_v, n_trials=10)
+        best_params = _optimize_lightgbm(X_t, y_t, X_v, y_v, n_trials=10, timeout=timeout)
         print(f" [Optuna LightGBM] Mejores pars encontrados: {best_params}")
         
         X_train_full = df_train.drop(columns=[target_col]).values

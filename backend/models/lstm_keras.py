@@ -3,12 +3,28 @@ import pandas as pd
 from sklearn.preprocessing import MinMaxScaler
 from sklearn.metrics import mean_squared_error, mean_absolute_error
 import os
+import time
 
 # Desactivar warnings de tensorflow por consola
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 import tensorflow as tf
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout, Input
+from tensorflow.keras.callbacks import Callback
+
+class TimeoutCallback(Callback):
+    def __init__(self, timeout):
+        super().__init__()
+        self.timeout = timeout
+        self.start_time = None
+
+    def on_train_begin(self, logs=None):
+        self.start_time = time.time()
+
+    def on_batch_end(self, batch, logs=None):
+        if self.timeout is not None and (time.time() - self.start_time) > self.timeout:
+            self.model.stop_training = True
+            print(f"\n[Timeout] Entrenamiento Keras detenido después de {self.timeout}s")
 
 def _create_sequences(data, seq_length):
     X, y = [], []
@@ -17,7 +33,7 @@ def _create_sequences(data, seq_length):
         y.append(data[i + seq_length])
     return np.array(X), np.array(y)
 
-def train_lstm_keras(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', seq_length: int = 14) -> dict:
+def train_lstm_keras(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', seq_length: int = 14, timeout: int = None) -> dict:
     """
     Entrena un modelo LSTM puro utilizando Keras.
     """
@@ -51,8 +67,10 @@ def train_lstm_keras(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: 
         
         model.compile(optimizer='adam', loss='mean_squared_error')
         
+        callbacks = [TimeoutCallback(timeout)] if timeout else []
+        
         # Entrenamiento (pocas épocas y batch ajustado para rapidez del prototipo local)
-        model.fit(X_train, y_train, epochs=10, batch_size=32, verbose=0, validation_split=0.1)
+        model.fit(X_train, y_train, epochs=10, batch_size=32, verbose=0, validation_split=0.1, callbacks=callbacks)
         
         forecast_scaled = model.predict(X_test, verbose=0)
         forecast = scaler.inverse_transform(forecast_scaled).flatten()
