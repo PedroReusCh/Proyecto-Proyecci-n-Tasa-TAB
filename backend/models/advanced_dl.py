@@ -1,13 +1,18 @@
 import pandas as pd
 import numpy as np
 from sklearn.metrics import mean_squared_error, mean_absolute_error
-from neuralforecast import NeuralForecast
-from neuralforecast.models import NBEATS
 import os
 import logging
 import warnings
 
+# Suppress PyTorch Lightning and NeuralForecast warnings globally
+warnings.filterwarnings("ignore", category=UserWarning, module="pytorch_lightning")
+warnings.filterwarnings("ignore", category=UserWarning, module="neuralforecast")
+warnings.filterwarnings("ignore", category=DeprecationWarning, module="pytorch_lightning")
 logging.getLogger("pytorch_lightning").setLevel(logging.ERROR)
+
+from neuralforecast import NeuralForecast
+from neuralforecast.models import NBEATS
 
 def train_nbeats(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB') -> dict:
     """
