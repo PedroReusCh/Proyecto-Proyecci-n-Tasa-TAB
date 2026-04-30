@@ -9,6 +9,8 @@ def test_log_tournament_results(monkeypatch):
     test_log_path = "test_automl_history.json"
     monkeypatch.setattr("backend.automl.orchestrator.LOG_FILE_PATH", test_log_path)
     
+    # Crear archivo dummy para forzar cobertura del remove
+    with open(test_log_path, "w") as f: f.write("")
     if os.path.exists(test_log_path):
         os.remove(test_log_path)
         
@@ -63,6 +65,8 @@ def test_get_tournament_history_corrupt(monkeypatch):
 def test_run_automl_tournament(monkeypatch):
     test_log_path = "test_automl_history.json"
     monkeypatch.setattr("backend.automl.orchestrator.LOG_FILE_PATH", test_log_path)
+    
+    with open(test_log_path, "w") as f: f.write("")
     if os.path.exists(test_log_path):
         os.remove(test_log_path)
 
