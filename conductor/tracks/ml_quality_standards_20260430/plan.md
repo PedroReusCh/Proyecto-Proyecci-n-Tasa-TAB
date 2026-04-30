@@ -5,11 +5,11 @@ Este plan sigue el flujo de trabajo de TDD con una meta de cobertura del 100%.
 ## Fase 1: Validación y Reproducibilidad
 
 ### Tarea 1: Esquemas de Validación de Datos
-- [ ] **Task: Implementar validación Pydantic para ingesta de datos**
-    - [ ] Escribir tests que validen el rechazo de CSVs con columnas faltantes o tipos incorrectos.
-    - [ ] Implementar modelos Pydantic para `Tasa TAB` y `Variables Exógenas`.
-    - [ ] Integrar validación en `backend/data/ingestion.py`.
-    - [ ] Verificar cobertura del 100% en el módulo de validación.
+- [x] **Task: Implementar validación Pydantic para ingesta de datos** [8764c92]
+    - [x] Escribir tests que validen el rechazo de CSVs con columnas faltantes o tipos incorrectos.
+    - [x] Implementar modelos Pydantic para `Tasa TAB` y `Variables Exógenas`.
+    - [x] Integrar validación en `backend/data/ingestion.py`.
+    - [x] Verificar cobertura del 100% en el módulo de validación.
 
 ### Tarea 2: Control de Semillas Aleatorias
 - [ ] **Task: Centralizar gestión de semillas para reproducibilidad**
