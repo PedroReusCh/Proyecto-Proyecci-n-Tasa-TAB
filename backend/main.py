@@ -10,7 +10,7 @@ from data.ingestion import get_tab_data
 from data.external_api import get_exogenous_data
 from eda.exploratory import run_eda
 from features.engineering import build_features
-from automl.orchestrator import run_automl_tournament
+from automl.orchestrator import run_automl_tournament, get_tournament_history
 from utils.reproducibility import set_global_seed
 
 app = FastAPI(
@@ -80,3 +80,8 @@ def start_automl(background_tasks: BackgroundTasks):
 def get_status():
     """Consulta el estado y los resultados actuales."""
     return LATEST_RESULTS
+
+@app.get("/api/automl/history")
+def get_history():
+    """Consulta el historial de torneos pasados."""
+    return get_tournament_history()
