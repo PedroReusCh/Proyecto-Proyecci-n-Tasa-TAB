@@ -74,31 +74,40 @@ def test_run_automl_tournament(monkeypatch):
     dates = pd.date_range("2020-01-01", periods=100)
     df = pd.DataFrame({"Tasa_TAB": range(100)}, index=dates)
     
-    # Mocks para modelos
+    # Mocks para modelos con nombres de función alineados a la nomenclatura real
     def mock_model_success(name, mae, rmse):
-        return lambda *args, **kwargs: {'model_name': name, 'mae': mae, 'rmse': rmse, 'forecast': [1,2,3], 'params': {'p': 1}}
+        def mock_func(*args, **kwargs):
+            return {'model_name': name, 'mae': mae, 'rmse': rmse, 'forecast': [1,2,3], 'params': {'p': 1}}
+        # Convertir "Theta Method" -> "theta", "LSTM PyTorch" -> "lstm_torch"
+        clean_name = name.lower().replace(' ', '_').replace('-', '').replace('(', '').replace(')', '')
+        mock_func.__name__ = f"train_{clean_name}"
+        return mock_func
         
     def mock_model_error(*args, **kwargs):
         return {'error': 'failed'}
+    mock_model_error.__name__ = "train_lstm_keras"
 
-    monkeypatch.setattr("backend.automl.orchestrator.train_arima", mock_model_success("ARIMA", 0.5, 0.6))
-    monkeypatch.setattr("backend.automl.orchestrator.train_prophet", mock_model_success("Prophet", 0.4, 0.5))
-    monkeypatch.setattr("backend.automl.orchestrator.train_holt_winters", mock_model_success("HoltWinters", 0.6, 0.7))
-    monkeypatch.setattr("backend.automl.orchestrator.train_xgboost", mock_model_success("XGBoost", 0.2, 0.3))
-    monkeypatch.setattr("backend.automl.orchestrator.train_lightgbm", mock_model_success("LightGBM", 0.1, 0.2)) # GANADOR
-    monkeypatch.setattr("backend.automl.orchestrator.train_nbeats", mock_model_success("N-BEATS", 0.3, 0.4))
+    monkeypatch.setattr("backend.automl.orchestrator.train_arima", mock_model_success("arima", 0.5, 0.6))
+    monkeypatch.setattr("backend.automl.orchestrator.train_prophet", mock_model_success("prophet", 0.4, 0.5))
+    monkeypatch.setattr("backend.automl.orchestrator.train_holt_winters", mock_model_success("holt_winters", 0.6, 0.7))
+    monkeypatch.setattr("backend.automl.orchestrator.train_theta", mock_model_success("theta", 0.7, 0.8))
+    monkeypatch.setattr("backend.automl.orchestrator.train_xgboost", mock_model_success("xgboost", 0.2, 0.3))
+    monkeypatch.setattr("backend.automl.orchestrator.train_lightgbm", mock_model_success("lightgbm", 0.1, 0.2)) # GANADOR
+    monkeypatch.setattr("backend.automl.orchestrator.train_catboost", mock_model_success("catboost", 0.35, 0.45))
+    monkeypatch.setattr("backend.automl.orchestrator.train_elasticnet", mock_model_success("elasticnet", 0.45, 0.55))
+    monkeypatch.setattr("backend.automl.orchestrator.train_nbeats", mock_model_success("advanced_dl", 0.3, 0.4))
     monkeypatch.setattr("backend.automl.orchestrator.train_lstm_keras", mock_model_error) # ERROR INTENCIONAL
-    monkeypatch.setattr("backend.automl.orchestrator.train_lstm_torch", mock_model_success("LSTM PyTorch", 0.8, 0.9))
+    monkeypatch.setattr("backend.automl.orchestrator.train_lstm_torch", mock_model_success("lstm_torch", 0.8, 0.9))
     
     result = run_automl_tournament(df)
     
-    assert result['winner'] == 'LightGBM'
+    assert result['winner'] == 'LIGHTGBM'
     assert result['winner_metrics']['mae'] == 0.1
-    assert len(result['scoreboard']) == 7 # Keras falló
+    assert len(result['scoreboard']) == 10 # Keras falló, 11 - 1 = 10
     
     history = get_tournament_history()
     assert len(history) == 1
-    assert history[0]["model_name"] == "LightGBM"
+    assert history[0]["model_name"] == "LIGHTGBM"
     assert history[0]["params"]["p"] == 1
     
     if os.path.exists(test_log_path):

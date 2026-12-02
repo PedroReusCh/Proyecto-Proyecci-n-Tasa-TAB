@@ -1,0 +1,30 @@
+# Entornos virtuales Python
+venv/
+.venv/
+env/
+
+# Caché y artefactos de compilación/pruebas Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Artefactos de ejecución AutoML / Deep Learning
+catboost_info/
+lightning_logs/
+automl_results_cache.json
+automl_history.json
+processed_downloads.json
+temp_*
+cbf_historical_temp.xlsx
+
+# Dependencias y compilados de Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.npm-cache/
+
+# Archivos de sistema e IDE
+.DS_Store
+Thumbs.db

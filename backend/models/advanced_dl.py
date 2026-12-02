@@ -32,11 +32,14 @@ def train_nbeats(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             # Configurar modelo con arquitecturas genericas buenas pero sin reventar la RAM/CPU local
+            # Limitar el input_size dinámicamente para no exceder la longitud del train histórico
+            input_size = int(max(14, min(2 * h, len(df_train) // 3)))
+            
             models = [
                 NBEATS(
                     h=h, 
-                    input_size=2 * h, # Cuantos datos histicos evalua hacia atras
-                    max_steps=50,     # Maximos pasos de gradiente 
+                    input_size=input_size, 
+                    max_steps=50,     
                     scaler_type='standard',
                     enable_progress_bar=False
                 )

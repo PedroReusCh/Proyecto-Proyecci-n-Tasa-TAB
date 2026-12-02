@@ -1,0 +1,15 @@
+fastapi
+uvicorn
+pandas
+numpy
+scikit-learn
+statsmodels
+prophet
+xgboost
+lightgbm
+tensorflow
+torch
+requests
+python-multipart
+optuna
+neuralforecast

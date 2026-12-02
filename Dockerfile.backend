@@ -1,0 +1,26 @@
+FROM python:3.10-slim
+
+# Instalar dependencias del sistema indispensables para modelos matemáticos
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    gcc \
+    g++ \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copiar requerimientos e instalar dependencias
+COPY requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copiar datos históricos necesarios y archivos fuentes
+COPY "Tasa TAB UF 360 .csv" ./
+COPY backend/ ./backend/
+
+EXPOSE 8000
+
+# Asegurar importes relativos correctos del orquestador en PYTHONPATH
+ENV PYTHONPATH=/app/backend
+
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

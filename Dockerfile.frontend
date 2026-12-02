@@ -1,0 +1,22 @@
+# --- Etapa de Compilación ---
+FROM node:18-alpine AS build
+
+WORKDIR /app
+
+# Instalar dependencias
+COPY frontend/package*.json ./
+RUN npm install
+
+# Copiar archivos fuente y compilar
+COPY frontend/ ./
+RUN npm run build
+
+# --- Etapa de Distribución de Producción con Nginx ---
+FROM nginx:alpine
+
+# Copiar archivos estáticos compilados hacia el directorio raíz de Nginx
+COPY --from=build /app/dist /usr/share/nginx/html
+
+EXPOSE 80
+
+CMD ["nginx", "-g", "daemon off;"]
