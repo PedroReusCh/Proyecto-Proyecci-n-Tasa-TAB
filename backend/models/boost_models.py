@@ -1,261 +1,441 @@
+import logging
+import warnings
+import numpy as np
+import optuna
 import pandas as pd
 import xgboost as xgb
 import lightgbm as lgb
 from catboost import CatBoostRegressor
 from sklearn.linear_model import ElasticNet
-from sklearn.metrics import mean_squared_error, mean_absolute_error
-import numpy as np
-import optuna
-import logging
-import warnings
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 # Apagar logs innecesarios de optuna para no ensuciar la consola
 optuna.logging.set_verbosity(optuna.logging.WARNING)
+logger = logging.getLogger(__name__)
 
-def _optimize_xgboost(X_train, y_train, X_val, y_val, n_trials=10, timeout=None):
-    """Busca el hiper-parametro optimo para XGBoost."""
+
+def _get_horizon_steps(horizon: int, max_step: int) -> list[int]:
+    """
+    Construye la grilla determinista de pasos s para Direct-Horizon Conditioning.
+    Si horizon < 90 retorna todos los pasos [1..s_max].
+    Si horizon >= 90 retorna ~17-19 pasos ancla incluyendo pasos cortos clave y s_max.
+    """
+    h = int(horizon)
+    s_max = max(1, min(h, int(max_step)))
+    if h < 90:
+        return list(range(1, s_max + 1))
+
+    geom = np.unique(np.round(np.geomspace(1, s_max, 14)).astype(int))
+    anchors = np.array([1, 2, 3, 5, 7, 10, 14, 21, 30, s_max], dtype=int)
+    anchors = anchors[(anchors >= 1) & (anchors <= s_max)]
+    steps = np.unique(np.concatenate([geom, anchors]))
+    return [int(s) for s in steps]
+
+
+def _build_direct_horizon_dataset(
+    df_seg: pd.DataFrame,
+    feature_cols: list[str],
+    target_col: str,
+    steps: list[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Genera pares causales (X_t + horizon_step=s, delta_y = y_{t+s} - y_t)
+    respetando estrictamente la cota t + s < len(df_seg).
+    """
+    n = len(df_seg)
+    base_features = df_seg[feature_cols].to_numpy(dtype=float)
+    y = df_seg[target_col].to_numpy(dtype=float)
+
+    x_blocks = []
+    y_blocks = []
+    for s in steps:
+        if s < 1 or s >= n:
+            continue
+        n_origins = n - s
+        step_col = np.full((n_origins, 1), float(s), dtype=float)
+        x_blocks.append(np.hstack([base_features[:n_origins], step_col]))
+        y_blocks.append(y[s:] - y[:n_origins])
+
+    if not x_blocks:
+        raise ValueError(
+            f"No fue posible construir pares causales Direct-Horizon con n={n} y steps={steps}."
+        )
+    return np.vstack(x_blocks), np.concatenate(y_blocks)
+
+
+def _build_validation_pairs(
+    train_sub: pd.DataFrame,
+    val_sub: pd.DataFrame,
+    feature_cols: list[str],
+    target_col: str,
+    horizon: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Construye el conjunto de validación desde el origen de corte (última fila de train_sub)
+    hacia val_sub sin invadir df_test.
+    """
+    val_horizon = min(int(horizon), max(1, len(val_sub)))
+    origin_row = train_sub.iloc[-1]
+    y_origin = float(origin_row[target_col])
+    x_origin = origin_row[feature_cols].to_numpy(dtype=float)
+
+    steps_cut = np.arange(1, val_horizon + 1, dtype=float)
+    X_cut = np.column_stack([np.tile(x_origin, (val_horizon, 1)), steps_cut])
+    y_cut = val_sub[target_col].iloc[:val_horizon].to_numpy(dtype=float) - y_origin
+
+    if len(val_sub) >= 4:
+        s_max_val = min(val_horizon, max(1, len(val_sub) - 2))
+        steps_val = _get_horizon_steps(val_horizon, s_max_val)
+        X_int, y_int = _build_direct_horizon_dataset(
+            val_sub, feature_cols=feature_cols, target_col=target_col, steps=steps_val
+        )
+        return np.vstack([X_cut, X_int]), np.concatenate([y_cut, y_int])
+
+    return X_cut, y_cut
+
+
+def _prepare_direct_horizon_splits(
+    df_train: pd.DataFrame,
+    df_test: pd.DataFrame,
+    target_col: str,
+    horizon: int,
+) -> dict:
+    """Valida entradas y prepara matrices Direct-Horizon cero-fuga para entrenamiento e inferencia."""
+    if df_train is None or df_train.empty:
+        raise ValueError("df_train está vacío.")
+    if target_col not in df_train.columns:
+        raise ValueError(f"Columna objetivo '{target_col}' no encontrada en df_train.")
+    if len(df_train) < 20:
+        raise ValueError(
+            f"Serie de entrenamiento insuficiente ({len(df_train)} filas; mínimo 20)."
+        )
+
+    h = len(df_test) if df_test is not None else horizon
+    if h is None or int(h) <= 0:
+        raise ValueError("El horizonte de predicción debe ser un entero positivo.")
+    h = int(h)
+
+    feature_cols = list(df_train.columns)
+
+    val_size = min(max(10, h), max(4, len(df_train) // 4))
+    if len(df_train) - val_size < 6:
+        val_size = max(2, len(df_train) - 6)
+    train_sub = df_train.iloc[:-val_size]
+    val_sub = df_train.iloc[-val_size:]
+
+    s_max_sub = min(h, max(1, len(train_sub) - 2))
+    steps_sub = _get_horizon_steps(h, s_max_sub)
+    X_t, y_t = _build_direct_horizon_dataset(train_sub, feature_cols, target_col, steps_sub)
+    X_v, y_v = _build_validation_pairs(train_sub, val_sub, feature_cols, target_col, h)
+
+    s_max_full = min(h, max(1, len(df_train) - 2))
+    steps_full = _get_horizon_steps(h, s_max_full)
+    X_full, y_full = _build_direct_horizon_dataset(df_train, feature_cols, target_col, steps_full)
+
+    # Inferencia cero-fuga: solo la última fila conocida de df_train (T) replicada para s = 1..h
+    origin_row = df_train.iloc[-1]
+    y_origin = float(origin_row[target_col])
+    x_origin = origin_row[feature_cols].to_numpy(dtype=float)
+    X_pred = np.column_stack([np.tile(x_origin, (h, 1)), np.arange(1, h + 1, dtype=float)])
+
+    return {
+        "h": h,
+        "feature_cols": feature_cols,
+        "X_t": X_t,
+        "y_t": y_t,
+        "X_v": X_v,
+        "y_v": y_v,
+        "X_full": X_full,
+        "y_full": y_full,
+        "X_pred": X_pred,
+        "y_origin": y_origin,
+    }
+
+
+def _evaluate_metrics(df_test: pd.DataFrame, target_col: str, forecast: np.ndarray) -> tuple:
+    """Calcula RMSE y MAE solo si df_test contiene valores reales finitos."""
+    if df_test is not None and target_col in df_test.columns:
+        y_test = df_test[target_col].to_numpy(dtype=float)
+        if len(y_test) == len(forecast) and np.all(np.isfinite(y_test)):
+            rmse = float(np.sqrt(mean_squared_error(y_test, forecast)))
+            mae = float(mean_absolute_error(y_test, forecast))
+            return rmse, mae
+    return None, None
+
+
+def _extract_best_params(study: optuna.Study, default_params: dict) -> dict:
+    completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+    return study.best_params if completed else dict(default_params)
+
+
+def _optimize_xgboost(X_train, y_train, X_val, y_val, n_trials=10, timeout=None, seed: int = 42):
+    """Busca el hiper-parámetro óptimo para XGBoost."""
+    default_params = {
+        "n_estimators": 100,
+        "learning_rate": 0.05,
+        "max_depth": 4,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+    }
+
     def objective(trial):
         params = {
-            'n_estimators': trial.suggest_int('n_estimators', 50, 300),
-            'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.2, log=True),
-            'max_depth': trial.suggest_int('max_depth', 3, 9),
-            'subsample': trial.suggest_float('subsample', 0.6, 1.0),
-            'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
-            'random_state': 42
+            "n_estimators": trial.suggest_int("n_estimators", 50, 300),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
+            "max_depth": trial.suggest_int("max_depth", 2, 6),
+            "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
+            "random_state": seed,
+            "n_jobs": 1,
         }
-        
+
         model = xgb.XGBRegressor(**params)
         model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
-        
-        preds = model.predict(X_val)
-        mae = mean_absolute_error(y_val, preds)
-        return mae
-        
-    study = optuna.create_study(direction='minimize')
-    study.optimize(objective, n_trials=n_trials, timeout=timeout)
-    return study.best_params
 
-def train_xgboost(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', timeout: int = None) -> dict:
+        preds = model.predict(X_val)
+        return mean_absolute_error(y_val, preds)
+
+    sampler = optuna.samplers.TPESampler(seed=seed)
+    study = optuna.create_study(direction="minimize", sampler=sampler)
+    study.optimize(objective, n_trials=n_trials, timeout=timeout)
+    return _extract_best_params(study, default_params)
+
+
+def train_xgboost(
+    df_train: pd.DataFrame,
+    df_test: pd.DataFrame = None,
+    target_col: str = "Tasa_TAB",
+    horizon: int = None,
+    timeout: int = None,
+    seed: int = 42,
+) -> dict:
     try:
-        # Hacer un mini-split de validacion del train para Optuna (ultimos 15 dias del set de prueba)
-        val_size = 15
-        train_sub = df_train.iloc[:-val_size]
-        val_sub = df_train.iloc[-val_size:]
-        
-        X_t = train_sub.drop(columns=[target_col]).values
-        y_t = train_sub[target_col].values
-        X_v = val_sub.drop(columns=[target_col]).values
-        y_v = val_sub[target_col].values
-        
-        best_params = _optimize_xgboost(X_t, y_t, X_v, y_v, n_trials=10, timeout=timeout)
-        print(f" [Optuna XGBoost] Mejores pars encontrados: {best_params}")
-        
-        # Re-entrenar con todos los datos y los parametros ideales
-        X_train_full = df_train.drop(columns=[target_col]).values
-        y_train_full = df_train[target_col].values
-        
-        X_test = df_test.drop(columns=[target_col]).values
-        y_test = df_test[target_col].values
-        
-        final_model = xgb.XGBRegressor(**best_params, random_state=42)
-        final_model.fit(X_train_full, y_train_full)
-        
-        forecast = final_model.predict(X_test)
-        
-        rmse = np.sqrt(mean_squared_error(y_test, forecast))
-        mae = mean_absolute_error(y_test, forecast)
-        
+        data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
+        best_params = _optimize_xgboost(
+            data["X_t"], data["y_t"], data["X_v"], data["y_v"], n_trials=10, timeout=timeout, seed=seed
+        )
+        logger.debug("[Optuna XGBoost] Mejores parámetros: %s", best_params)
+
+        final_model = xgb.XGBRegressor(**best_params, random_state=seed, n_jobs=1)
+        final_model.fit(data["X_full"], data["y_full"])
+
+        delta_pred = final_model.predict(data["X_pred"])
+        forecast = data["y_origin"] + delta_pred
+        rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
+
         return {
-            'model_name': 'XGBoost (Optuna)',
-            'rmse': float(rmse),
-            'mae': float(mae),
-            'forecast': forecast.tolist()
+            "model_name": "XGBoost (Optuna)",
+            "rmse": rmse,
+            "mae": mae,
+            "forecast": forecast.tolist(),
         }
     except Exception as e:
-        return {'model_name': 'XGBoost (Optuna)', 'error': str(e)}
+        return {"model_name": "XGBoost (Optuna)", "error": str(e)}
 
-def _optimize_lightgbm(X_train, y_train, X_val, y_val, n_trials=10, timeout=None):
-    """Busca el hiper-parametro optimo para LightGBM."""
+
+def _optimize_lightgbm(X_train, y_train, X_val, y_val, n_trials=10, timeout=None, seed: int = 42):
+    """Busca el hiper-parámetro óptimo para LightGBM."""
+    default_params = {
+        "n_estimators": 100,
+        "learning_rate": 0.05,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "subsample": 0.8,
+    }
+
     def objective(trial):
         params = {
-            'n_estimators': trial.suggest_int('n_estimators', 50, 300),
-            'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.2, log=True),
-            'num_leaves': trial.suggest_int('num_leaves', 20, 150),
-            'max_depth': trial.suggest_int('max_depth', 3, 12),
-            'subsample': trial.suggest_float('subsample', 0.6, 1.0),
-            'random_state': 42,
-            'verbose': -1
+            "n_estimators": trial.suggest_int("n_estimators", 50, 300),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
+            "num_leaves": trial.suggest_int("num_leaves", 7, 31),
+            "max_depth": trial.suggest_int("max_depth", 2, 6),
+            "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+            "random_state": seed,
+            "n_jobs": 1,
+            "verbose": -1,
         }
-        
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             model = lgb.LGBMRegressor(**params)
             model.fit(X_train, y_train, eval_set=[(X_val, y_val)])
             preds = model.predict(X_val)
-            
-        mae = mean_absolute_error(y_val, preds)
-        return mae
-        
-    study = optuna.create_study(direction='minimize')
-    study.optimize(objective, n_trials=n_trials, timeout=timeout)
-    return study.best_params
 
-def train_lightgbm(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', timeout: int = None) -> dict:
+        return mean_absolute_error(y_val, preds)
+
+    sampler = optuna.samplers.TPESampler(seed=seed)
+    study = optuna.create_study(direction="minimize", sampler=sampler)
+    study.optimize(objective, n_trials=n_trials, timeout=timeout)
+    return _extract_best_params(study, default_params)
+
+
+def train_lightgbm(
+    df_train: pd.DataFrame,
+    df_test: pd.DataFrame = None,
+    target_col: str = "Tasa_TAB",
+    horizon: int = None,
+    timeout: int = None,
+    seed: int = 42,
+) -> dict:
     try:
-        val_size = 15
-        train_sub = df_train.iloc[:-val_size]
-        val_sub = df_train.iloc[-val_size:]
-        
-        X_t = train_sub.drop(columns=[target_col]).values
-        y_t = train_sub[target_col].values
-        X_v = val_sub.drop(columns=[target_col]).values
-        y_v = val_sub[target_col].values
-        
-        best_params = _optimize_lightgbm(X_t, y_t, X_v, y_v, n_trials=10, timeout=timeout)
-        print(f" [Optuna LightGBM] Mejores pars encontrados: {best_params}")
-        
-        X_train_full = df_train.drop(columns=[target_col]).values
-        y_train_full = df_train[target_col].values
-        
-        X_test = df_test.drop(columns=[target_col]).values
-        y_test = df_test[target_col].values
-        
+        data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
+        best_params = _optimize_lightgbm(
+            data["X_t"], data["y_t"], data["X_v"], data["y_v"], n_trials=10, timeout=timeout, seed=seed
+        )
+        logger.debug("[Optuna LightGBM] Mejores parámetros: %s", best_params)
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            # El parámetro verbose es critico para no ver warnings infinitos
-            final_model = lgb.LGBMRegressor(**best_params, random_state=42, verbose=-1)
-            final_model.fit(X_train_full, y_train_full)
-            forecast = final_model.predict(X_test)
-        
-        rmse = np.sqrt(mean_squared_error(y_test, forecast))
-        mae = mean_absolute_error(y_test, forecast)
-        
+            final_model = lgb.LGBMRegressor(**best_params, random_state=seed, n_jobs=1, verbose=-1)
+            final_model.fit(data["X_full"], data["y_full"])
+            delta_pred = final_model.predict(data["X_pred"])
+
+        forecast = data["y_origin"] + delta_pred
+        rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
+
         return {
-            'model_name': 'LightGBM (Optuna)',
-            'rmse': float(rmse),
-            'mae': float(mae),
-            'forecast': forecast.tolist()
+            "model_name": "LightGBM (Optuna)",
+            "rmse": rmse,
+            "mae": mae,
+            "forecast": forecast.tolist(),
         }
     except Exception as e:
-        return {'model_name': 'LightGBM (Optuna)', 'error': str(e)}
+        return {"model_name": "LightGBM (Optuna)", "error": str(e)}
 
-# ====================================================================
-# NUEVOS MODELOS COMPETITIVOS: CATBOOST Y ELASTICNET (v4.0)
-# ====================================================================
 
-def _optimize_catboost(X_train, y_train, X_val, y_val, n_trials=10, timeout=None):
-    """Busca los hiperparametros optimos para CatBoost."""
+def _optimize_catboost(X_train, y_train, X_val, y_val, n_trials=10, timeout=None, seed: int = 42):
+    """Busca los hiperparámetros óptimos para CatBoost."""
+    default_params = {
+        "iterations": 120,
+        "learning_rate": 0.05,
+        "depth": 4,
+        "l2_leaf_reg": 3.0,
+    }
+    if len(y_train) == 0 or np.ptp(y_train) == 0.0:
+        return dict(default_params)
+
     def objective(trial):
         params = {
-            'iterations': trial.suggest_int('iterations', 50, 300),
-            'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.2, log=True),
-            'depth': trial.suggest_int('depth', 3, 8),
-            'l2_leaf_reg': trial.suggest_float('l2_leaf_reg', 1.0, 10.0),
-            'random_seed': 42,
-            'verbose': 0
+            "iterations": trial.suggest_int("iterations", 50, 300),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
+            "depth": trial.suggest_int("depth", 2, 6),
+            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1.0, 10.0),
+            "random_seed": seed,
+            "thread_count": 1,
+            "verbose": 0,
+            "allow_writing_files": False,
         }
-        
+
         model = CatBoostRegressor(**params)
         model.fit(X_train, y_train, eval_set=(X_val, y_val), early_stopping_rounds=15, verbose=False)
         preds = model.predict(X_val)
-        mae = mean_absolute_error(y_val, preds)
-        return mae
-        
-    study = optuna.create_study(direction='minimize')
-    study.optimize(objective, n_trials=n_trials, timeout=timeout)
-    return study.best_params
+        return mean_absolute_error(y_val, preds)
 
-def train_catboost(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', timeout: int = None) -> dict:
-    """Entrena un modelo CatBoostRegressor con hiperparametros optimizados por Optuna."""
+    sampler = optuna.samplers.TPESampler(seed=seed)
+    study = optuna.create_study(direction="minimize", sampler=sampler)
+    study.optimize(objective, n_trials=n_trials, timeout=timeout)
+    return _extract_best_params(study, default_params)
+
+
+def train_catboost(
+    df_train: pd.DataFrame,
+    df_test: pd.DataFrame = None,
+    target_col: str = "Tasa_TAB",
+    horizon: int = None,
+    timeout: int = None,
+    seed: int = 42,
+) -> dict:
+    """Entrena un modelo CatBoostRegressor con Direct-Horizon Conditioning y Optuna."""
     try:
-        val_size = 15
-        train_sub = df_train.iloc[:-val_size]
-        val_sub = df_train.iloc[-val_size:]
-        
-        X_t = train_sub.drop(columns=[target_col]).values
-        y_t = train_sub[target_col].values
-        X_v = val_sub.drop(columns=[target_col]).values
-        y_v = val_sub[target_col].values
-        
-        best_params = _optimize_catboost(X_t, y_t, X_v, y_v, n_trials=10, timeout=timeout)
-        print(f" [Optuna CatBoost] Mejores pars encontrados: {best_params}")
-        
-        X_train_full = df_train.drop(columns=[target_col]).values
-        y_train_full = df_train[target_col].values
-        
-        X_test = df_test.drop(columns=[target_col]).values
-        y_test = df_test[target_col].values
-        
-        final_model = CatBoostRegressor(**best_params, random_seed=42, verbose=0)
-        final_model.fit(X_train_full, y_train_full)
-        forecast = final_model.predict(X_test)
-        
-        rmse = np.sqrt(mean_squared_error(y_test, forecast))
-        mae = mean_absolute_error(y_test, forecast)
-        
+        data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
+        y_full = data["y_full"]
+        if np.ptp(y_full) == 0.0:
+            delta_pred = np.full(data["h"], float(y_full[0]), dtype=float)
+        else:
+            best_params = _optimize_catboost(
+                data["X_t"], data["y_t"], data["X_v"], data["y_v"], n_trials=10, timeout=timeout, seed=seed
+            )
+            logger.debug("[Optuna CatBoost] Mejores parámetros: %s", best_params)
+
+            final_model = CatBoostRegressor(
+                **best_params,
+                random_seed=seed,
+                thread_count=1,
+                verbose=0,
+                allow_writing_files=False,
+            )
+            final_model.fit(data["X_full"], y_full)
+            delta_pred = final_model.predict(data["X_pred"])
+
+        forecast = data["y_origin"] + delta_pred
+        rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
+
         return {
-            'model_name': 'CatBoost (Optuna)',
-            'rmse': float(rmse),
-            'mae': float(mae),
-            'forecast': forecast.tolist()
+            "model_name": "CatBoost (Optuna)",
+            "rmse": rmse,
+            "mae": mae,
+            "forecast": forecast.tolist(),
         }
     except Exception as e:
-        return {'model_name': 'CatBoost (Optuna)', 'error': str(e)}
+        return {"model_name": "CatBoost (Optuna)", "error": str(e)}
 
-def _optimize_elasticnet(X_train, y_train, X_val, y_val, n_trials=15, timeout=None):
-    """Busca los hiperparametros optimos para ElasticNet."""
+
+def _optimize_elasticnet(X_train, y_train, X_val, y_val, n_trials=15, timeout=None, seed: int = 42):
+    """Busca los hiperparámetros óptimos para ElasticNet estandarizado."""
+    default_params = {"alpha": 0.01, "l1_ratio": 0.5}
+
     def objective(trial):
         params = {
-            'alpha': trial.suggest_float('alpha', 1e-5, 10.0, log=True),
-            'l1_ratio': trial.suggest_float('l1_ratio', 0.0, 1.0),
-            'random_state': 42,
-            'max_iter': 2000
+            "alpha": trial.suggest_float("alpha", 1e-5, 10.0, log=True),
+            "l1_ratio": trial.suggest_float("l1_ratio", 0.0, 1.0),
+            "random_state": seed,
+            "max_iter": 3000,
         }
-        
-        model = ElasticNet(**params)
+
+        model = make_pipeline(StandardScaler(), ElasticNet(**params))
         model.fit(X_train, y_train)
         preds = model.predict(X_val)
-        mae = mean_absolute_error(y_val, preds)
-        return mae
-        
-    study = optuna.create_study(direction='minimize')
-    study.optimize(objective, n_trials=n_trials, timeout=timeout)
-    return study.best_params
+        return mean_absolute_error(y_val, preds)
 
-def train_elasticnet(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', timeout: int = None) -> dict:
-    """Entrena un regresor lineal ElasticNet con regularizacion L1/L2 optimizada con Optuna (baseline financiero)."""
+    sampler = optuna.samplers.TPESampler(seed=seed)
+    study = optuna.create_study(direction="minimize", sampler=sampler)
+    study.optimize(objective, n_trials=n_trials, timeout=timeout)
+    return _extract_best_params(study, default_params)
+
+
+def train_elasticnet(
+    df_train: pd.DataFrame,
+    df_test: pd.DataFrame = None,
+    target_col: str = "Tasa_TAB",
+    horizon: int = None,
+    timeout: int = None,
+    seed: int = 42,
+) -> dict:
+    """Entrena un regresor lineal ElasticNet estandarizado con Direct-Horizon Conditioning."""
     try:
-        val_size = 15
-        train_sub = df_train.iloc[:-val_size]
-        val_sub = df_train.iloc[-val_size:]
-        
-        X_t = train_sub.drop(columns=[target_col]).values
-        y_t = train_sub[target_col].values
-        X_v = val_sub.drop(columns=[target_col]).values
-        y_v = val_sub[target_col].values
-        
-        best_params = _optimize_elasticnet(X_t, y_t, X_v, y_v, n_trials=15, timeout=timeout)
-        print(f" [Optuna ElasticNet] Mejores pars encontrados: {best_params}")
-        
-        X_train_full = df_train.drop(columns=[target_col]).values
-        y_train_full = df_train[target_col].values
-        
-        X_test = df_test.drop(columns=[target_col]).values
-        y_test = df_test[target_col].values
-        
-        final_model = ElasticNet(**best_params, random_state=42, max_iter=3000)
-        final_model.fit(X_train_full, y_train_full)
-        forecast = final_model.predict(X_test)
-        
-        rmse = np.sqrt(mean_squared_error(y_test, forecast))
-        mae = mean_absolute_error(y_test, forecast)
-        
+        data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
+        best_params = _optimize_elasticnet(
+            data["X_t"], data["y_t"], data["X_v"], data["y_v"], n_trials=15, timeout=timeout, seed=seed
+        )
+        logger.debug("[Optuna ElasticNet] Mejores parámetros: %s", best_params)
+
+        final_model = make_pipeline(
+            StandardScaler(),
+            ElasticNet(**best_params, random_state=seed, max_iter=3000),
+        )
+        final_model.fit(data["X_full"], data["y_full"])
+        delta_pred = final_model.predict(data["X_pred"])
+
+        forecast = data["y_origin"] + delta_pred
+        rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
+
         return {
-            'model_name': 'ElasticNet (Optuna)',
-            'rmse': float(rmse),
-            'mae': float(mae),
-            'forecast': forecast.tolist()
+            "model_name": "ElasticNet (Optuna)",
+            "rmse": rmse,
+            "mae": mae,
+            "forecast": forecast.tolist(),
         }
     except Exception as e:
-        return {'model_name': 'ElasticNet (Optuna)', 'error': str(e)}
-
+        return {"model_name": "ElasticNet (Optuna)", "error": str(e)}

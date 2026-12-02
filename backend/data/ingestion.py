@@ -1,21 +1,26 @@
 import pandas as pd
 import os
+import threading
 from backend.utils.schemas import TabRowSchema
 
 # Determinar la ruta base y el archivo
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CSV_PATH = os.path.join(BASE_DIR, "Tasa TAB UF 360 .csv")
 
+# Lock dedicado para sincronizar lecturas y escrituras sobre el CSV histórico
+_csv_lock = threading.RLock()
+
 def get_tab_data() -> pd.DataFrame:
     """
     Lee y limpia el archivo CSV histórico de la Tasa TAB UF 360 días.
     Retorna un DataFrame de Pandas estandarizado con la fecha como índice temporal.
     """
-    if not os.path.exists(CSV_PATH):
-        raise FileNotFoundError(f"No se encontró el archivo histórico en: {CSV_PATH}")
+    with _csv_lock:
+        if not os.path.exists(CSV_PATH):
+            raise FileNotFoundError(f"No se encontró el archivo histórico en: {CSV_PATH}")
 
-    # Cargar CSV usando punto y coma, y parseando las comas europeas/latinas como decimales
-    df = pd.read_csv(CSV_PATH, sep=';', decimal=',', encoding='utf-8')
+        # Cargar CSV usando punto y coma, y parseando las comas europeas/latinas como decimales
+        df = pd.read_csv(CSV_PATH, sep=';', decimal=',', encoding='utf-8')
     
     # Estandarizar nombres de columnas
     if len(df.columns) < 2:

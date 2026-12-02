@@ -1,16 +1,17 @@
-import numpy as np
-import pandas as pd
-from sklearn.preprocessing import MinMaxScaler
-from sklearn.metrics import mean_squared_error, mean_absolute_error
 import os
 import time
+import numpy as np
+import pandas as pd
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from sklearn.preprocessing import StandardScaler
 
 # Desactivar warnings de tensorflow por consola
-os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 import tensorflow as tf
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import LSTM, Dense, Dropout, Input
 from tensorflow.keras.callbacks import Callback
+from tensorflow.keras.layers import Dense, Dropout, Input, LSTM
+from tensorflow.keras.models import Sequential
+
 
 class TimeoutCallback(Callback):
     def __init__(self, timeout):
@@ -26,65 +27,141 @@ class TimeoutCallback(Callback):
             self.model.stop_training = True
             print(f"\n[Timeout] Entrenamiento Keras detenido después de {self.timeout}s")
 
-def _create_sequences(data, seq_length):
-    X, y = [], []
-    for i in range(len(data) - seq_length):
-        X.append(data[i:(i + seq_length)])
-        y.append(data[i + seq_length])
-    return np.array(X), np.array(y)
 
-def train_lstm_keras(df_train: pd.DataFrame, df_test: pd.DataFrame, target_col: str = 'Tasa_TAB', seq_length: int = 14, timeout: int = None) -> dict:
+def _build_mimo_sequences(y: np.ndarray, seq_length: int, horizon: int):
     """
-    Entrena un modelo LSTM puro utilizando Keras.
+    Construye ventanas MIMO causales (X_i, Y_i) sobre diferencias de primer orden:
+    - X_i: diferencias [t - seq_length + 1 .. t] de Tasa_TAB
+    - Y_i: desplazamientos acumulados [y_{t+1} - y_t, ..., y_{t+h} - y_t]
+    """
+    diffs = np.diff(y)
+    n = len(y)
+    n_windows = n - seq_length - horizon
+    if n_windows < 1:
+        raise ValueError(
+            f"Serie insuficiente ({n} filas) para seq_length={seq_length} y horizon={horizon}."
+        )
+
+    n_val = max(1, int(n_windows * 0.1)) if n_windows >= 10 else 0
+    n_train = n_windows - n_val
+
+    # Ajustar scalers estrictamente sobre train_sub (sin incluir validación interna)
+    train_diff_end = seq_length + n_train - 1
+    x_scaler = StandardScaler()
+    x_scaler.fit(diffs[:train_diff_end].reshape(-1, 1))
+    scaled_diffs = x_scaler.transform(diffs.reshape(-1, 1)).flatten()
+
+    X_all, Y_all = [], []
+    for t in range(seq_length, n - horizon):
+        X_all.append(scaled_diffs[t - seq_length : t].reshape(seq_length, 1))
+        Y_all.append(y[t + 1 : t + 1 + horizon] - y[t])
+
+    X_arr = np.asarray(X_all, dtype=np.float32)
+    Y_arr = np.asarray(Y_all, dtype=np.float32)
+
+    X_train_sub = X_arr[:n_train]
+    Y_train_sub = Y_arr[:n_train]
+    y_scaler = StandardScaler()
+    Y_train_scaled = y_scaler.fit_transform(Y_train_sub).astype(np.float32)
+
+    if n_val > 0:
+        X_val_sub = X_arr[n_train:]
+        Y_val_scaled = y_scaler.transform(Y_arr[n_train:]).astype(np.float32)
+    else:
+        X_val_sub, Y_val_scaled = None, None
+
+    last_window = scaled_diffs[-seq_length:].reshape(1, seq_length, 1).astype(np.float32)
+    return X_train_sub, Y_train_scaled, X_val_sub, Y_val_scaled, last_window, y_scaler
+
+
+def train_lstm_keras(
+    df_train: pd.DataFrame,
+    df_test: pd.DataFrame = None,
+    target_col: str = "Tasa_TAB",
+    seq_length: int = 14,
+    horizon: int = None,
+    timeout: int = None,
+    seed: int = 42,
+) -> dict:
+    """
+    Entrena un modelo LSTM MIMO directo utilizando Keras sin fuga de datos desde df_test.
     """
     try:
-        # Se necesita escalar los datos para redes neuronales
-        scaler = MinMaxScaler(feature_range=(0, 1))
-        
-        # Entrenamos el scaler solo con test para evitar Data Leakage
-        train_data = df_train[[target_col]].values
-        scaled_train = scaler.fit_transform(train_data)
-        
-        # Preparar data concatenando un poco de train para la primera prediccion de test
-        full_data = pd.concat([df_train[[target_col]], df_test[[target_col]]]).values
-        inputs = full_data[len(full_data) - len(df_test) - seq_length:]
-        scaled_inputs = scaler.transform(inputs)
-        
-        # Secuencias de train
-        X_train, y_train = _create_sequences(scaled_train, seq_length)
-        # Secuencias de test
-        X_test, y_test = _create_sequences(scaled_inputs, seq_length)
-        
-        # Arquitectura Keras
-        model = Sequential([
-            Input(shape=(seq_length, 1)),
-            LSTM(50, activation='tanh', return_sequences=True),
-            Dropout(0.2),
-            LSTM(50, activation='tanh'),
-            Dropout(0.2),
-            Dense(1)
-        ])
-        
-        model.compile(optimizer='adam', loss='mean_squared_error')
-        
-        callbacks = [TimeoutCallback(timeout)] if timeout else []
-        
-        # Entrenamiento (pocas épocas y batch ajustado para rapidez del prototipo local)
-        model.fit(X_train, y_train, epochs=10, batch_size=32, verbose=0, validation_split=0.1, callbacks=callbacks)
-        
-        forecast_scaled = model.predict(X_test, verbose=0)
-        forecast = scaler.inverse_transform(forecast_scaled).flatten()
-        
-        actuals = df_test[target_col].values
-        
-        rmse = np.sqrt(mean_squared_error(actuals, forecast))
-        mae = mean_absolute_error(actuals, forecast)
-        
+        if df_train is None or df_train.empty or target_col not in df_train.columns:
+            raise ValueError("df_train inválido o sin columna objetivo.")
+
+        h = len(df_test) if df_test is not None else horizon
+        if h is None or int(h) <= 0:
+            raise ValueError("El horizonte debe ser un entero positivo.")
+        h = int(h)
+
+        if len(df_train) < max(seq_length + 2, 20):
+            raise ValueError(
+                f"Serie demasiado corta ({len(df_train)} filas) para entrenar LSTM (Keras)."
+            )
+
+        y = df_train[target_col].to_numpy(dtype=float)
+        if not np.all(np.isfinite(y)):
+            raise ValueError("La serie de entrenamiento contiene valores no finitos.")
+
+        (
+            X_train,
+            Y_train_scaled,
+            X_val,
+            Y_val_scaled,
+            last_window,
+            y_scaler,
+        ) = _build_mimo_sequences(y, seq_length=seq_length, horizon=h)
+
+        tf.keras.backend.clear_session()
+        tf.keras.utils.set_random_seed(seed)
+
+        model = Sequential(
+            [
+                Input(shape=(seq_length, 1)),
+                LSTM(50, activation="tanh", return_sequences=True),
+                Dropout(0.2),
+                LSTM(50, activation="tanh"),
+                Dropout(0.2),
+                Dense(h),
+            ]
+        )
+
+        optimizer = tf.keras.optimizers.Adam(learning_rate=0.001, clipnorm=1.0)
+        model.compile(optimizer=optimizer, loss="mean_squared_error")
+
+        callbacks = [TimeoutCallback(timeout)] if timeout is not None else []
+        fit_kwargs = {
+            "epochs": 15,
+            "batch_size": 32,
+            "verbose": 0,
+            "callbacks": callbacks,
+            "shuffle": True,
+        }
+        if X_val is not None:
+            fit_kwargs["validation_data"] = (X_val, Y_val_scaled)
+
+        model.fit(X_train, Y_train_scaled, **fit_kwargs)
+
+        # Inferencia MIMO en una sola pasada con la última ventana de df_train (cero lectura de df_test)
+        delta_scaled = model.predict(last_window, verbose=0)
+        delta_pred = y_scaler.inverse_transform(delta_scaled).flatten()
+        forecast = float(y[-1]) + delta_pred
+
+        tf.keras.backend.clear_session()
+
+        rmse, mae = None, None
+        if df_test is not None and target_col in df_test.columns:
+            actuals = df_test[target_col].to_numpy(dtype=float)
+            if len(actuals) == len(forecast) and np.all(np.isfinite(actuals)):
+                rmse = float(np.sqrt(mean_squared_error(actuals, forecast)))
+                mae = float(mean_absolute_error(actuals, forecast))
+
         return {
-            'model_name': 'LSTM (Keras)',
-            'rmse': float(rmse),
-            'mae': float(mae),
-            'forecast': forecast.tolist()
+            "model_name": "LSTM (Keras)",
+            "rmse": rmse,
+            "mae": mae,
+            "forecast": forecast.tolist(),
         }
     except Exception as e:
-        return {'model_name': 'LSTM (Keras)', 'error': str(e)}
+        return {"model_name": "LSTM (Keras)", "error": str(e)}

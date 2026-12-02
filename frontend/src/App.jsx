@@ -1,11 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import axios from 'axios';
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer
 } from 'recharts';
+import { automlService } from './services/automlService';
+import { useAutoMLPolling } from './hooks/useAutoMLPolling';
 import './App.css';
-
-const API_URL = 'http://localhost:8000/api/automl';
 
 const MODEL_COLORS = {
   "ARIMA": "#ec4899",
@@ -30,45 +29,32 @@ const MODEL_COLORS = {
 };
 
 function App() {
-  const [data, setData] = useState({ status: 'idle', eda: null, automl: null, logs: [] });
-  const [loading, setLoading] = useState(false);
   const [horizon, setHorizon] = useState(30);
+  const { data, networkError, refreshNow } = useAutoMLPolling(horizon);
   const [activeModels, setActiveModels] = useState({});
-  
-  // Nuevos estados para la ingesta interactiva
-  const [inputFecha, setInputFecha] = useState('');
-  const [inputTasa, setInputTasa] = useState('');
-  const [dragActive, setDragActive] = useState(false);
-  const [selectedFile, setSelectedFile] = useState(null);
-  const [ingestStatus, setIngestStatus] = useState({ type: '', message: '' });
+
+  // Estados de carga desdoblados por acción con bloqueo mutuo coherente
+  const [startingTournament, setStartingTournament] = useState(false);
+  const [submittingManual, setSubmittingManual] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
   const [scanningDownloads, setScanningDownloads] = useState(false);
   const [syncingWeb, setSyncingWeb] = useState(false);
 
+  // Estados para la ingesta interactiva
+  const [inputFecha, setInputFecha] = useState('');
+  const [inputTasa, setInputTasa] = useState('');
+  const [dragActive, setDragActive] = useState(false);
+  const [ingestStatus, setIngestStatus] = useState({ type: '', message: '' });
+
   const terminalContainerRef = useRef(null);
 
-  const fetchStatus = async () => {
-    try {
-      const res = await axios.get(`${API_URL}/status?horizon=${horizon}`);
-      setData(res.data);
-      if (res.data.status === 'running') {
-        setTimeout(fetchStatus, 3000); // Polling rápido si está entrenando
-      }
-    } catch (err) {
-      console.error("Error al consultar estado:", err);
-    }
-  };
-
-  useEffect(() => {
-    fetchStatus();
-    
-    // Polling continuo de fondo cada 15s para capturar auto-actualizaciones del demonio de Descargas
-    const interval = setInterval(() => {
-      fetchStatus();
-    }, 15000);
-
-    return () => clearInterval(interval);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [horizon]);
+  const isAnyActionPending =
+    startingTournament ||
+    submittingManual ||
+    uploadingFile ||
+    scanningDownloads ||
+    syncingWeb;
+  const isBusy = data.status === 'running' || isAnyActionPending;
 
   // Hacer scroll automático interno de la terminal cuando lleguen nuevos logs
   useEffect(() => {
@@ -78,15 +64,27 @@ function App() {
   }, [data.logs]);
 
   const handleStartTournament = async () => {
-    setLoading(true);
+    setStartingTournament(true);
     setIngestStatus({ type: '', message: '' });
     try {
-      await axios.post(`${API_URL}/start?horizon=${horizon}`);
-      fetchStatus();
+      const result = await automlService.startTournament(horizon);
+      if (result?.started === false) {
+        setIngestStatus({
+          type: 'info',
+          message: result.message || 'El entrenamiento ya está en curso.',
+        });
+      } else if (result?.message) {
+        setIngestStatus({
+          type: 'info',
+          message: result.message,
+        });
+      }
+      refreshNow();
     } catch (err) {
-      console.error(err);
+      const errMsg = err.response?.data?.detail || 'Ocurrió un error al iniciar el torneo AutoML.';
+      setIngestStatus({ type: 'error', message: errMsg });
     } finally {
-      setLoading(false);
+      setStartingTournament(false);
     }
   };
 
@@ -106,39 +104,42 @@ function App() {
     }
 
     try {
-      setLoading(true);
+      setSubmittingManual(true);
       setIngestStatus({ type: 'info', message: 'Ingresando registro y disparando reentrenamiento...' });
-      
+
       // Formatear fecha YYYY-MM-DD -> DD-MM-YYYY
       const parts = inputFecha.split('-');
       const formattedDate = `${parts[2]}-${parts[1]}-${parts[0]}`;
 
-      const response = await axios.post('http://localhost:8000/api/data/append-manual', {
-        fecha: formattedDate,
-        tasa_tab: parseFloat(inputTasa)
-      });
+      const response = await automlService.appendManual(
+        {
+          fecha: formattedDate,
+          tasa_tab: parseFloat(inputTasa),
+        },
+        horizon
+      );
 
-      setIngestStatus({ type: 'success', message: response.data.message });
+      setIngestStatus({ type: 'success', message: response.message });
       setInputFecha('');
       setInputTasa('');
-      fetchStatus();
+      refreshNow();
     } catch (err) {
       const errMsg = err.response?.data?.detail || 'Ocurrió un error al ingresar el registro.';
       setIngestStatus({ type: 'error', message: errMsg });
     } finally {
-      setLoading(false);
+      setSubmittingManual(false);
     }
   };
 
-  // Escanear carpeta de Descargas de Windows
+  // Escanear carpeta de Descargas configurada en el servidor
   const handleScanDownloads = async () => {
     try {
       setScanningDownloads(true);
-      setIngestStatus({ type: 'info', message: 'Escaneando carpeta C:\\Users\\preusc\\Downloads...' });
-      
-      const response = await axios.post('http://localhost:8000/api/data/import-cbf-excel');
-      setIngestStatus({ type: 'success', message: response.data.message });
-      fetchStatus();
+      setIngestStatus({ type: 'info', message: 'Escaneando carpeta de Descargas configurada en el servidor...' });
+
+      const response = await automlService.importCbfExcel(horizon);
+      setIngestStatus({ type: 'success', message: response.message });
+      refreshNow();
     } catch (err) {
       const errMsg = err.response?.data?.detail || 'No se encontraron archivos nuevos en Descargas.';
       setIngestStatus({ type: 'error', message: errMsg });
@@ -152,10 +153,10 @@ function App() {
     try {
       setSyncingWeb(true);
       setIngestStatus({ type: 'info', message: 'Sincronizando directamente desde la web de la CBF...' });
-      
-      const response = await axios.post('http://localhost:8000/api/data/sync-cbf-web');
-      setIngestStatus({ type: 'success', message: response.data.message });
-      fetchStatus();
+
+      const response = await automlService.syncCbfWeb(horizon);
+      setIngestStatus({ type: 'success', message: response.message });
+      refreshNow();
     } catch (err) {
       const errMsg = err.response?.data?.detail || 'Error al conectar y sincronizar con la CBF.';
       setIngestStatus({ type: 'error', message: errMsg });
@@ -168,6 +169,7 @@ function App() {
   const handleDrag = (e) => {
     e.preventDefault();
     e.stopPropagation();
+    if (isBusy) return;
     if (e.type === "dragenter" || e.type === "dragover") {
       setDragActive(true);
     } else if (e.type === "dragleave") {
@@ -179,7 +181,8 @@ function App() {
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
-    
+    if (isBusy) return;
+
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
       const file = e.dataTransfer.files[0];
       handleFileProcess(file);
@@ -189,11 +192,14 @@ function App() {
   const handleFileChange = (e) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
+      e.target.value = '';
       handleFileProcess(file);
     }
   };
 
   const handleFileProcess = async (file) => {
+    if (isBusy) return;
+
     const ext = file.name.split('.').pop().toLowerCase();
     if (ext !== 'csv' && ext !== 'xlsx' && ext !== 'xls') {
       setIngestStatus({ type: 'error', message: 'Formato inválido. Suba archivos CSV o Excel (.xlsx/.xls).' });
@@ -201,26 +207,18 @@ function App() {
     }
 
     try {
-      setLoading(true);
+      setUploadingFile(true);
       setIngestStatus({ type: 'info', message: `Procesando archivo '${file.name}'...` });
-      
-      const formData = new FormData();
-      formData.append('file', file);
 
-      const response = await axios.post('http://localhost:8000/api/data/upload-file', formData, {
-        headers: {
-          'Content-Type': 'multipart/form-data'
-        }
-      });
+      const response = await automlService.uploadFile(file, horizon);
 
-      setIngestStatus({ type: 'success', message: response.data.message });
-      setSelectedFile(null);
-      fetchStatus();
+      setIngestStatus({ type: 'success', message: response.message });
+      refreshNow();
     } catch (err) {
       const errMsg = err.response?.data?.detail || 'Error al procesar el archivo.';
       setIngestStatus({ type: 'error', message: errMsg });
     } finally {
-      setLoading(false);
+      setUploadingFile(false);
     }
   };
 
@@ -277,19 +275,30 @@ function App() {
             </select>
           </div>
 
-          <span className={`status-badge status-${data.status}`}>
-            Estado: {data.status.toUpperCase()}
+          <span className={`status-badge status-${data.status || 'idle'}`}>
+            Estado: {(data.status || 'idle').toUpperCase()}
           </span>
           
           <button 
             className="btn-primary" 
             onClick={handleStartTournament}
-            disabled={data.status === 'running' || loading}
+            disabled={isBusy}
           >
-            {data.status === 'running' ? 'Entrenando Modelos...' : 'Iniciar Torneo de Pronósticos'}
+            {data.status === 'running'
+              ? 'Entrenando Modelos...'
+              : startingTournament
+                ? 'Iniciando Torneo...'
+                : 'Iniciar Torneo de Pronósticos'}
           </button>
         </div>
       </header>
+
+      {networkError && (
+        <div className="ingest-alert alert-error" role="alert">
+          <span className="alert-icon">⚠️</span>
+          <div className="alert-content">{networkError}</div>
+        </div>
+      )}
 
       <div className="grid-layout">
         
@@ -401,8 +410,8 @@ function App() {
                     required
                   />
                 </div>
-                <button type="submit" className="btn-secondary" disabled={data.status === 'running' || loading}>
-                  {loading ? 'Procesando...' : 'Agregar & Reentrenar'}
+                <button type="submit" className="btn-secondary" disabled={isBusy}>
+                  {submittingManual ? 'Ingresando...' : 'Agregar & Reentrenar'}
                 </button>
               </form>
             </div>
@@ -416,11 +425,19 @@ function App() {
                 onDragOver={handleDrag}
                 onDragLeave={handleDrag}
                 onDrop={handleDrop}
-                onClick={() => document.getElementById('fileInput').click()}
+                onClick={() => {
+                  if (!isBusy) {
+                    document.getElementById('fileInput')?.click();
+                  }
+                }}
               >
                 <div className="drop-zone-content">
                   <span className="drop-icon">📂</span>
-                  <p>Arrastre su archivo CSV o Excel aquí o haga clic para buscar</p>
+                  <p>
+                    {uploadingFile
+                      ? 'Subiendo y procesando archivo...'
+                      : 'Arrastre su archivo CSV o Excel aquí o haga clic para buscar'}
+                  </p>
                   <span className="drop-hint">Formatos: .csv, .xlsx, .xls</span>
                 </div>
                 <input
@@ -428,6 +445,7 @@ function App() {
                   id="fileInput"
                   className="hidden-file-input"
                   accept=".csv,.xlsx,.xls"
+                  disabled={isBusy}
                   onChange={handleFileChange}
                   style={{ display: 'none' }}
                 />
@@ -438,7 +456,7 @@ function App() {
             <div className="ingest-section actions-section">
               <h4 className="subsection-title">Sincronización CBF</h4>
               <p className="section-description">
-                Descargue el archivo de tasas históricas directamente desde el portal oficial de Chilean Benchmarks Facility (CBF) y cárguelo, o escanee su carpeta de Descargas de Windows.
+                Descargue el archivo de tasas históricas directamente desde el portal oficial de Chilean Benchmarks Facility (CBF) y cárguelo, o escanee la carpeta de Descargas configurada.
               </p>
               <div className="action-buttons">
                 <a
@@ -452,7 +470,7 @@ function App() {
                 <button
                   onClick={handleScanDownloads}
                   className="btn-secondary btn-scan"
-                  disabled={data.status === 'running' || scanningDownloads}
+                  disabled={isBusy}
                 >
                   {scanningDownloads ? 'Escaneando...' : '🔍 Escanear Descargas'}
                 </button>
@@ -460,7 +478,7 @@ function App() {
               <button
                 onClick={handleSyncWebCBF}
                 className="btn-primary btn-sync-web"
-                disabled={data.status === 'running' || syncingWeb}
+                disabled={isBusy}
                 style={{ width: '100%', marginTop: '0.75rem', background: 'linear-gradient(135deg, #2563eb, #1d4ed8)' }}
               >
                 {syncingWeb ? '🔄 Sincronizando...' : '🌐 Sincronizar Directo desde Web CBF'}

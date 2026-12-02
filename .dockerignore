@@ -1,0 +1,11 @@
+venv/
+.git/
+backend/tests/
+__pycache__/
+*.pyc
+*.pyo
+*.json
+catboost_info/
+lightning_logs/
+.coverage
+frontend/node_modules/
