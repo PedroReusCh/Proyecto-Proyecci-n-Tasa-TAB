@@ -99,13 +99,13 @@ def test_run_automl_tournament(monkeypatch, tmp_path):
     monkeypatch.setattr("backend.automl.orchestrator.train_lightgbm", mock_model_success("lightgbm", 0.1, 0.2)) # GANADOR
     monkeypatch.setattr("backend.automl.orchestrator.train_catboost", mock_model_success("catboost", 0.35, 0.45))
     monkeypatch.setattr("backend.automl.orchestrator.train_elasticnet", mock_model_success("elasticnet", 0.45, 0.55))
-    monkeypatch.setattr("backend.automl.orchestrator.train_nbeats", mock_model_success("advanced_dl", 0.3, 0.4))
+    monkeypatch.setattr("backend.automl.orchestrator.train_nbeats", mock_model_success("nbeats", 0.3, 0.4))
     monkeypatch.setattr("backend.automl.orchestrator.train_lstm_keras", mock_model_error) # ERROR INTENCIONAL
     monkeypatch.setattr("backend.automl.orchestrator.train_lstm_torch", mock_model_success("lstm_torch", 0.8, 0.9))
 
     result = run_automl_tournament(df)
 
-    assert result['winner'] == 'LIGHTGBM'
+    assert result['winner'] == 'LightGBM (Optuna)'
     assert result['winner_metrics']['mae'] == 0.1
     assert len(result['scoreboard']) == 11 # Keras falló, 12 - 1 = 11
     assert result['cv_folds'] >= 1
@@ -114,5 +114,5 @@ def test_run_automl_tournament(monkeypatch, tmp_path):
 
     history = get_tournament_history()
     assert len(history) == 1
-    assert history[0]["model_name"] == "LIGHTGBM"
+    assert history[0]["model_name"] == "LightGBM (Optuna)"
     assert history[0]["params"]["p"] == 1

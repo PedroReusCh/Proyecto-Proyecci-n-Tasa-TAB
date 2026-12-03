@@ -170,13 +170,17 @@ def _build_internal_cv_folds(
     return folds
 
 
-def _prepare_direct_horizon_splits(
+def _prepare_optuna_splits(
     df_train: pd.DataFrame,
-    df_test: pd.DataFrame,
-    target_col: str,
-    horizon: int,
+    df_test: pd.DataFrame = None,
+    target_col: str = "Tasa_TAB",
+    horizon: int = None,
+    val_size: int = None,
 ) -> dict:
-    """Valida entradas y prepara matrices Direct-Horizon cero-fuga para entrenamiento e inferencia."""
+    """
+    Valida entradas y prepara particiones Direct-Horizon + CV interno cero-fuga
+    compartidas por los 4 modelos tabulares/lineales optimizados con Optuna.
+    """
     if df_train is None or df_train.empty:
         raise ValueError("df_train está vacío.")
     if target_col not in df_train.columns:
@@ -193,7 +197,10 @@ def _prepare_direct_horizon_splits(
 
     feature_cols = list(df_train.columns)
 
-    val_size = min(15, max(1, len(df_train) // 5))
+    if val_size is None:
+        val_size = min(15, max(1, len(df_train) // 5))
+    else:
+        val_size = max(1, min(int(val_size), len(df_train) - 6))
     if len(df_train) - val_size < 6:
         val_size = max(1, len(df_train) - 6)
     train_sub = df_train.iloc[:-val_size]
@@ -231,6 +238,16 @@ def _prepare_direct_horizon_splits(
         "X_pred": X_pred,
         "y_origin": y_origin,
     }
+
+
+def _prepare_direct_horizon_splits(
+    df_train: pd.DataFrame,
+    df_test: pd.DataFrame = None,
+    target_col: str = "Tasa_TAB",
+    horizon: int = None,
+) -> dict:
+    """Alias retrocompatible de _prepare_optuna_splits."""
+    return _prepare_optuna_splits(df_train, df_test=df_test, target_col=target_col, horizon=horizon)
 
 
 def _evaluate_metrics(df_test: pd.DataFrame, target_col: str, forecast: np.ndarray) -> tuple:
@@ -282,6 +299,25 @@ def _effective_timeout(timeout):
     if timeout is None:
         return 45.0
     return min(float(timeout), 45.0)
+
+
+def _run_optuna_study(
+    objective,
+    default_params: dict,
+    n_trials: int = 30,
+    timeout=None,
+    seed: int = 42,
+    iter_key: str = None,
+) -> dict:
+    """Ejecuta un estudio Optuna con TPESampler reproducible y MedianPruner."""
+    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
+    pruner = optuna.pruners.MedianPruner()
+    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
+
+    eff_timeout = _effective_timeout(timeout)
+    if eff_timeout > 0 and n_trials > 0:
+        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
+    return _extract_best_params(study, default_params, iter_key=iter_key)
 
 
 def _optimize_xgboost(
@@ -352,14 +388,14 @@ def _optimize_xgboost(
         trial.set_user_attr("best_iteration", int(round(np.mean(best_iters))))
         return float(np.mean(fold_maes))
 
-    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
-    pruner = optuna.pruners.MedianPruner()
-    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
-
-    eff_timeout = _effective_timeout(timeout)
-    if eff_timeout > 0 and n_trials > 0:
-        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
-    return _extract_best_params(study, default_params, iter_key="n_estimators")
+    return _run_optuna_study(
+        objective,
+        default_params,
+        n_trials=n_trials,
+        timeout=timeout,
+        seed=seed,
+        iter_key="n_estimators",
+    )
 
 
 def train_xgboost(
@@ -371,7 +407,7 @@ def train_xgboost(
     seed: int = 42,
 ) -> dict:
     try:
-        data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
+        data = _prepare_optuna_splits(df_train, df_test, target_col, horizon)
         best_params = _optimize_xgboost(
             data["X_t"],
             data["y_t"],
@@ -471,14 +507,14 @@ def _optimize_lightgbm(
         trial.set_user_attr("best_iteration", int(round(np.mean(best_iters))))
         return float(np.mean(fold_maes))
 
-    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
-    pruner = optuna.pruners.MedianPruner()
-    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
-
-    eff_timeout = _effective_timeout(timeout)
-    if eff_timeout > 0 and n_trials > 0:
-        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
-    return _extract_best_params(study, default_params, iter_key="n_estimators")
+    return _run_optuna_study(
+        objective,
+        default_params,
+        n_trials=n_trials,
+        timeout=timeout,
+        seed=seed,
+        iter_key="n_estimators",
+    )
 
 
 def train_lightgbm(
@@ -490,7 +526,7 @@ def train_lightgbm(
     seed: int = 42,
 ) -> dict:
     try:
-        data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
+        data = _prepare_optuna_splits(df_train, df_test, target_col, horizon)
         best_params = _optimize_lightgbm(
             data["X_t"],
             data["y_t"],
@@ -592,14 +628,14 @@ def _optimize_catboost(
         trial.set_user_attr("best_iteration", int(round(np.mean(best_iters))))
         return float(np.mean(fold_maes))
 
-    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
-    pruner = optuna.pruners.MedianPruner()
-    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
-
-    eff_timeout = _effective_timeout(timeout)
-    if eff_timeout > 0 and n_trials > 0:
-        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
-    return _extract_best_params(study, default_params, iter_key="iterations")
+    return _run_optuna_study(
+        objective,
+        default_params,
+        n_trials=n_trials,
+        timeout=timeout,
+        seed=seed,
+        iter_key="iterations",
+    )
 
 
 def train_catboost(
@@ -612,7 +648,7 @@ def train_catboost(
 ) -> dict:
     """Entrena un modelo CatBoostRegressor con Direct-Horizon Conditioning y Optuna."""
     try:
-        data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
+        data = _prepare_optuna_splits(df_train, df_test, target_col, horizon)
         y_full = data["y_full"]
         col_names = data["feature_cols"] + ["horizon_step"]
 
@@ -707,14 +743,13 @@ def _optimize_elasticnet(
 
         return float(np.mean(fold_maes))
 
-    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
-    pruner = optuna.pruners.MedianPruner()
-    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
-
-    eff_timeout = _effective_timeout(timeout)
-    if eff_timeout > 0 and n_trials > 0:
-        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
-    return _extract_best_params(study, default_params)
+    return _run_optuna_study(
+        objective,
+        default_params,
+        n_trials=n_trials,
+        timeout=timeout,
+        seed=seed,
+    )
 
 
 def train_elasticnet(
@@ -727,7 +762,7 @@ def train_elasticnet(
 ) -> dict:
     """Entrena un regresor lineal ElasticNet estandarizado con Direct-Horizon Conditioning."""
     try:
-        data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
+        data = _prepare_optuna_splits(df_train, df_test, target_col, horizon)
         best_params = _optimize_elasticnet(
             data["X_t"],
             data["y_t"],
