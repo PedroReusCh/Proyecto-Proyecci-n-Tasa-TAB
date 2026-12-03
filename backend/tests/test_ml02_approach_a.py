@@ -1,4 +1,3 @@
-import asyncio
 import inspect
 import numpy as np
 import pandas as pd
@@ -56,14 +55,8 @@ def test_external_api_ipc_publication_lag_signature_and_shift(monkeypatch):
 
     monkeypatch.setattr(requests, "get", lambda url, **kwargs: MockResponse(url))
 
-    loop = asyncio.new_event_loop()
-    try:
-        df_lagged = loop.run_until_complete(build_exogenous_features(2024, 2024))
-        df_nolag = loop.run_until_complete(
-            build_exogenous_features(2024, 2024, ipc_publication_lag_days=0)
-        )
-    finally:
-        loop.close()
+    df_lagged = build_exogenous_features(2024, 2024)
+    df_nolag = build_exogenous_features(2024, 2024, ipc_publication_lag_days=0)
 
     # Con rezago por defecto (14 días), el IPC de 2024-01-01 no debe estar disponible antes del 2024-01-15
     assert pd.isna(df_lagged.loc[pd.Timestamp("2024-01-01"), "IPC"])

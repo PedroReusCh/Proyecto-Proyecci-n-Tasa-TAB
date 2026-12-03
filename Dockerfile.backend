@@ -24,7 +24,10 @@ USER appuser
 
 EXPOSE 8000
 
-# Asegurar paquete único 'backend.*' en PYTHONPATH
-ENV PYTHONPATH=/app
+# Asegurar paquete único 'backend.*' en PYTHONPATH y valores por defecto seguros
+ENV PYTHONPATH=/app \
+    TAB_CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+# Autenticación opcional para endpoints mutantes (dejar vacío para desactivar en local):
+# ENV TAB_API_KEY=
 
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

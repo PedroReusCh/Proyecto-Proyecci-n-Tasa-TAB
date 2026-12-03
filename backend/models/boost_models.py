@@ -65,7 +65,7 @@ def _build_direct_horizon_dataset(
     return np.vstack(x_blocks), np.concatenate(y_blocks)
 
 
-def _build_validation_pairs(
+def _build_validation_pairs_core(
     train_sub: pd.DataFrame,
     val_sub: pd.DataFrame,
     feature_cols: list[str],
@@ -96,6 +96,52 @@ def _build_validation_pairs(
     return X_cut, y_cut
 
 
+def _build_validation_pairs(
+    train_sub: pd.DataFrame,
+    val_sub: pd.DataFrame,
+    feature_cols: list[str],
+    target_col: str,
+    horizon: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Wrapper público interno de pares de validación para split único."""
+    return _build_validation_pairs_core(train_sub, val_sub, feature_cols, target_col, horizon)
+
+
+def _build_internal_cv_folds(
+    df_train: pd.DataFrame,
+    feature_cols: list[str],
+    target_col: str,
+    horizon: int,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """
+    Construye pliegues internos temporales expanding-window acordes al horizonte solicitado,
+    respetando estrictamente la cota causal t + s < len(train_sub_k).
+    """
+    n = len(df_train)
+    val_h = min(int(horizon), max(5, min(int(horizon), n // 4)))
+    min_train = max(12, n // 3)
+    if n - min_train < val_h:
+        val_h = max(1, min(15, n // 5))
+    k_cv = min(2, max(1, (n - min_train) // val_h))
+
+    folds = []
+    for fold_idx in range(k_cv):
+        split_k = n - (k_cv - fold_idx) * val_h
+        if split_k < 6 or split_k >= n:
+            continue
+        train_sub_k = df_train.iloc[:split_k]
+        val_sub_k = df_train.iloc[split_k : split_k + val_h]
+        s_max_k = min(int(horizon), max(1, len(train_sub_k) - 2))
+        steps_k = _get_horizon_steps(int(horizon), s_max_k)
+        X_tk, y_tk = _build_direct_horizon_dataset(train_sub_k, feature_cols, target_col, steps_k)
+        X_vk, y_vk = _build_validation_pairs_core(
+            train_sub_k, val_sub_k, feature_cols, target_col, int(horizon)
+        )
+        folds.append((X_tk, y_tk, X_vk, y_vk))
+
+    return folds
+
+
 def _prepare_direct_horizon_splits(
     df_train: pd.DataFrame,
     df_test: pd.DataFrame,
@@ -119,9 +165,9 @@ def _prepare_direct_horizon_splits(
 
     feature_cols = list(df_train.columns)
 
-    val_size = min(max(10, h), max(4, len(df_train) // 4))
+    val_size = min(15, max(1, len(df_train) // 5))
     if len(df_train) - val_size < 6:
-        val_size = max(2, len(df_train) - 6)
+        val_size = max(1, len(df_train) - 6)
     train_sub = df_train.iloc[:-val_size]
     val_sub = df_train.iloc[-val_size:]
 
@@ -129,6 +175,10 @@ def _prepare_direct_horizon_splits(
     steps_sub = _get_horizon_steps(h, s_max_sub)
     X_t, y_t = _build_direct_horizon_dataset(train_sub, feature_cols, target_col, steps_sub)
     X_v, y_v = _build_validation_pairs(train_sub, val_sub, feature_cols, target_col, h)
+
+    cv_folds = _build_internal_cv_folds(df_train, feature_cols, target_col, h)
+    if not cv_folds:
+        cv_folds = [(X_t, y_t, X_v, y_v)]
 
     s_max_full = min(h, max(1, len(df_train) - 2))
     steps_full = _get_horizon_steps(h, s_max_full)
@@ -147,6 +197,7 @@ def _prepare_direct_horizon_splits(
         "y_t": y_t,
         "X_v": X_v,
         "y_v": y_v,
+        "cv_folds": cv_folds,
         "X_full": X_full,
         "y_full": y_full,
         "X_pred": X_pred,
@@ -165,42 +216,122 @@ def _evaluate_metrics(df_test: pd.DataFrame, target_col: str, forecast: np.ndarr
     return None, None
 
 
-def _extract_best_params(study: optuna.Study, default_params: dict) -> dict:
+def _normalize_feature_importances(names: list[str], raw_values: np.ndarray) -> dict[str, float]:
+    """Normaliza importancias o magnitudes de coeficientes para que sumen 1.0."""
+    if not names:
+        return {}
+    vals = np.abs(np.asarray(raw_values, dtype=float))
+    vals = np.where(np.isfinite(vals), vals, 0.0)
+    total = float(np.sum(vals))
+    if total > 0.0:
+        norm = vals / total
+    else:
+        norm = np.full(len(names), 1.0 / len(names), dtype=float)
+    return {str(name): float(val) for name, val in zip(names, norm)}
+
+
+def _extract_best_params(study: optuna.Study, default_params: dict, iter_key: str = None) -> dict:
     completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
-    return study.best_params if completed else dict(default_params)
+    if not completed:
+        params = dict(default_params)
+        if iter_key and iter_key in params:
+            params["best_iteration_"] = int(params[iter_key])
+        return params
+
+    best_trial = study.best_trial
+    params = dict(best_trial.params)
+    if iter_key and "best_iteration" in best_trial.user_attrs:
+        best_iter = int(best_trial.user_attrs["best_iteration"])
+        best_iter = max(10, min(int(params.get(iter_key, best_iter)), best_iter))
+        params[iter_key] = best_iter
+        params["best_iteration_"] = best_iter
+    elif iter_key and iter_key in params:
+        params["best_iteration_"] = int(params[iter_key])
+    return params
 
 
-def _optimize_xgboost(X_train, y_train, X_val, y_val, n_trials=10, timeout=None, seed: int = 42):
-    """Busca el hiper-parámetro óptimo para XGBoost."""
+def _effective_timeout(timeout):
+    if timeout is None:
+        return 45.0
+    return min(float(timeout), 45.0)
+
+
+def _optimize_xgboost(
+    X_train,
+    y_train,
+    X_val,
+    y_val,
+    n_trials=30,
+    timeout=None,
+    seed: int = 42,
+    cv_folds=None,
+):
+    """Busca hiperparámetros óptimos para XGBoost con TPE reproducible, MedianPruner y CV temporal."""
     default_params = {
-        "n_estimators": 100,
+        "n_estimators": 80,
         "learning_rate": 0.05,
         "max_depth": 4,
+        "min_child_weight": 3,
         "subsample": 0.8,
         "colsample_bytree": 0.8,
+        "reg_alpha": 1e-2,
+        "reg_lambda": 1.0,
     }
+    folds = cv_folds if cv_folds else [(X_train, y_train, X_val, y_val)]
+    dmatrix_folds = [
+        (xgb.DMatrix(X_tr, label=y_tr), xgb.DMatrix(X_va, label=y_va), np.asarray(y_va, dtype=float))
+        for X_tr, y_tr, X_va, y_va in folds
+    ]
 
     def objective(trial):
-        params = {
-            "n_estimators": trial.suggest_int("n_estimators", 50, 300),
-            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
+        n_estimators = trial.suggest_int("n_estimators", 15, 35)
+        xgb_params = {
+            "eta": trial.suggest_float("learning_rate", 0.06, 0.30, log=True),
             "max_depth": trial.suggest_int("max_depth", 2, 6),
+            "min_child_weight": trial.suggest_int("min_child_weight", 1, 10),
             "subsample": trial.suggest_float("subsample", 0.6, 1.0),
             "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
-            "random_state": seed,
-            "n_jobs": 1,
+            "alpha": trial.suggest_float("reg_alpha", 1e-4, 5.0, log=True),
+            "lambda": trial.suggest_float("reg_lambda", 1e-3, 10.0, log=True),
+            "tree_method": "hist",
+            "max_bin": 16,
+            "eval_metric": "mae",
+            "seed": seed,
+            "nthread": 1,
         }
 
-        model = xgb.XGBRegressor(**params)
-        model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+        fold_maes = []
+        best_iters = []
+        for idx, (dtrain, dval, y_va) in enumerate(dmatrix_folds):
+            booster = xgb.train(
+                xgb_params,
+                dtrain,
+                num_boost_round=n_estimators,
+                evals=[(dval, "val")],
+                early_stopping_rounds=3,
+                verbose_eval=False,
+            )
+            preds = booster.predict(dval)
+            fold_maes.append(mean_absolute_error(y_va, preds))
+            bi = getattr(booster, "best_iteration", None)
+            best_iters.append((int(bi) + 1) if bi is not None else n_estimators)
 
-        preds = model.predict(X_val)
-        return mean_absolute_error(y_val, preds)
+            running_mean = float(np.mean(fold_maes))
+            trial.report(running_mean, step=idx)
+            if idx + 1 < len(dmatrix_folds) and trial.should_prune():
+                raise optuna.TrialPruned()
 
-    sampler = optuna.samplers.TPESampler(seed=seed)
-    study = optuna.create_study(direction="minimize", sampler=sampler)
-    study.optimize(objective, n_trials=n_trials, timeout=timeout)
-    return _extract_best_params(study, default_params)
+        trial.set_user_attr("best_iteration", int(round(np.mean(best_iters))))
+        return float(np.mean(fold_maes))
+
+    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
+    pruner = optuna.pruners.MedianPruner()
+    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
+
+    eff_timeout = _effective_timeout(timeout)
+    if eff_timeout > 0 and n_trials > 0:
+        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
+    return _extract_best_params(study, default_params, iter_key="n_estimators")
 
 
 def train_xgboost(
@@ -214,61 +345,112 @@ def train_xgboost(
     try:
         data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
         best_params = _optimize_xgboost(
-            data["X_t"], data["y_t"], data["X_v"], data["y_v"], n_trials=10, timeout=timeout, seed=seed
+            data["X_t"],
+            data["y_t"],
+            data["X_v"],
+            data["y_v"],
+            n_trials=30,
+            timeout=timeout,
+            seed=seed,
+            cv_folds=data["cv_folds"],
         )
         logger.debug("[Optuna XGBoost] Mejores parámetros: %s", best_params)
 
-        final_model = xgb.XGBRegressor(**best_params, random_state=seed, n_jobs=1)
+        fit_params = {k: v for k, v in best_params.items() if k != "best_iteration_"}
+        final_model = xgb.XGBRegressor(**fit_params, tree_method="hist", max_bin=16, random_state=seed, n_jobs=1)
         final_model.fit(data["X_full"], data["y_full"])
 
         delta_pred = final_model.predict(data["X_pred"])
         forecast = data["y_origin"] + delta_pred
         rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
 
+        col_names = data["feature_cols"] + ["horizon_step"]
+        fi = _normalize_feature_importances(col_names, final_model.feature_importances_)
+
         return {
             "model_name": "XGBoost (Optuna)",
             "rmse": rmse,
             "mae": mae,
             "forecast": forecast.tolist(),
+            "params": best_params,
+            "feature_importances": fi,
         }
     except Exception as e:
         return {"model_name": "XGBoost (Optuna)", "error": str(e)}
 
 
-def _optimize_lightgbm(X_train, y_train, X_val, y_val, n_trials=10, timeout=None, seed: int = 42):
-    """Busca el hiper-parámetro óptimo para LightGBM."""
+def _optimize_lightgbm(
+    X_train,
+    y_train,
+    X_val,
+    y_val,
+    n_trials=30,
+    timeout=None,
+    seed: int = 42,
+    cv_folds=None,
+):
+    """Busca hiperparámetros óptimos para LightGBM con TPE reproducible, MedianPruner y CV temporal."""
     default_params = {
-        "n_estimators": 100,
+        "n_estimators": 80,
         "learning_rate": 0.05,
         "num_leaves": 15,
         "max_depth": 4,
+        "min_child_samples": 10,
         "subsample": 0.8,
+        "reg_alpha": 1e-2,
+        "reg_lambda": 1.0,
     }
+    folds = cv_folds if cv_folds else [(X_train, y_train, X_val, y_val)]
 
     def objective(trial):
         params = {
-            "n_estimators": trial.suggest_int("n_estimators", 50, 300),
+            "n_estimators": trial.suggest_int("n_estimators", 50, 200),
             "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
             "num_leaves": trial.suggest_int("num_leaves", 7, 31),
             "max_depth": trial.suggest_int("max_depth", 2, 6),
+            "min_child_samples": trial.suggest_int("min_child_samples", 5, 30),
             "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-4, 5.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10.0, log=True),
             "random_state": seed,
+            "max_bin": 63,
             "n_jobs": 1,
             "verbose": -1,
         }
 
+        fold_maes = []
+        best_iters = []
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            model = lgb.LGBMRegressor(**params)
-            model.fit(X_train, y_train, eval_set=[(X_val, y_val)])
-            preds = model.predict(X_val)
+            for idx, (X_tr, y_tr, X_va, y_va) in enumerate(folds):
+                model = lgb.LGBMRegressor(**params)
+                model.fit(
+                    X_tr,
+                    y_tr,
+                    eval_set=[(X_va, y_va)],
+                    callbacks=[lgb.early_stopping(15, verbose=False)],
+                )
+                preds = model.predict(X_va)
+                fold_maes.append(mean_absolute_error(y_va, preds))
+                bi = getattr(model, "best_iteration_", None)
+                best_iters.append(int(bi) if (bi is not None and bi > 0) else params["n_estimators"])
 
-        return mean_absolute_error(y_val, preds)
+                running_mean = float(np.mean(fold_maes))
+                trial.report(running_mean, step=idx)
+                if idx + 1 < len(folds) and trial.should_prune():
+                    raise optuna.TrialPruned()
 
-    sampler = optuna.samplers.TPESampler(seed=seed)
-    study = optuna.create_study(direction="minimize", sampler=sampler)
-    study.optimize(objective, n_trials=n_trials, timeout=timeout)
-    return _extract_best_params(study, default_params)
+        trial.set_user_attr("best_iteration", int(round(np.mean(best_iters))))
+        return float(np.mean(fold_maes))
+
+    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
+    pruner = optuna.pruners.MedianPruner()
+    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
+
+    eff_timeout = _effective_timeout(timeout)
+    if eff_timeout > 0 and n_trials > 0:
+        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
+    return _extract_best_params(study, default_params, iter_key="n_estimators")
 
 
 def train_lightgbm(
@@ -282,61 +464,111 @@ def train_lightgbm(
     try:
         data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
         best_params = _optimize_lightgbm(
-            data["X_t"], data["y_t"], data["X_v"], data["y_v"], n_trials=10, timeout=timeout, seed=seed
+            data["X_t"],
+            data["y_t"],
+            data["X_v"],
+            data["y_v"],
+            n_trials=30,
+            timeout=timeout,
+            seed=seed,
+            cv_folds=data["cv_folds"],
         )
         logger.debug("[Optuna LightGBM] Mejores parámetros: %s", best_params)
 
+        fit_params = {k: v for k, v in best_params.items() if k != "best_iteration_"}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            final_model = lgb.LGBMRegressor(**best_params, random_state=seed, n_jobs=1, verbose=-1)
+            final_model = lgb.LGBMRegressor(**fit_params, max_bin=63, random_state=seed, n_jobs=1, verbose=-1)
             final_model.fit(data["X_full"], data["y_full"])
             delta_pred = final_model.predict(data["X_pred"])
 
         forecast = data["y_origin"] + delta_pred
         rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
 
+        col_names = data["feature_cols"] + ["horizon_step"]
+        fi = _normalize_feature_importances(col_names, final_model.feature_importances_)
+
         return {
             "model_name": "LightGBM (Optuna)",
             "rmse": rmse,
             "mae": mae,
             "forecast": forecast.tolist(),
+            "params": best_params,
+            "feature_importances": fi,
         }
     except Exception as e:
         return {"model_name": "LightGBM (Optuna)", "error": str(e)}
 
 
-def _optimize_catboost(X_train, y_train, X_val, y_val, n_trials=10, timeout=None, seed: int = 42):
-    """Busca los hiperparámetros óptimos para CatBoost."""
+def _optimize_catboost(
+    X_train,
+    y_train,
+    X_val,
+    y_val,
+    n_trials=30,
+    timeout=None,
+    seed: int = 42,
+    cv_folds=None,
+):
+    """Busca hiperparámetros óptimos para CatBoost con TPE reproducible, MedianPruner y CV temporal."""
     default_params = {
-        "iterations": 120,
+        "iterations": 100,
         "learning_rate": 0.05,
         "depth": 4,
         "l2_leaf_reg": 3.0,
     }
     if len(y_train) == 0 or np.ptp(y_train) == 0.0:
-        return dict(default_params)
+        out = dict(default_params)
+        out["best_iteration_"] = out["iterations"]
+        return out
+
+    folds = cv_folds if cv_folds else [(X_train, y_train, X_val, y_val)]
 
     def objective(trial):
         params = {
-            "iterations": trial.suggest_int("iterations", 50, 300),
+            "iterations": trial.suggest_int("iterations", 50, 200),
             "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
             "depth": trial.suggest_int("depth", 2, 6),
             "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1.0, 10.0),
             "random_seed": seed,
+            "border_count": 64,
             "thread_count": 1,
             "verbose": 0,
             "allow_writing_files": False,
         }
 
-        model = CatBoostRegressor(**params)
-        model.fit(X_train, y_train, eval_set=(X_val, y_val), early_stopping_rounds=15, verbose=False)
-        preds = model.predict(X_val)
-        return mean_absolute_error(y_val, preds)
+        fold_maes = []
+        best_iters = []
+        for idx, (X_tr, y_tr, X_va, y_va) in enumerate(folds):
+            if np.ptp(y_tr) == 0.0:
+                preds = np.full(len(y_va), float(y_tr[0]), dtype=float)
+                fold_maes.append(mean_absolute_error(y_va, preds))
+                best_iters.append(params["iterations"])
+                continue
 
-    sampler = optuna.samplers.TPESampler(seed=seed)
-    study = optuna.create_study(direction="minimize", sampler=sampler)
-    study.optimize(objective, n_trials=n_trials, timeout=timeout)
-    return _extract_best_params(study, default_params)
+            model = CatBoostRegressor(**params)
+            model.fit(X_tr, y_tr, eval_set=(X_va, y_va), early_stopping_rounds=15, verbose=False)
+            preds = model.predict(X_va)
+            fold_maes.append(mean_absolute_error(y_va, preds))
+            bi = model.get_best_iteration()
+            best_iters.append((int(bi) + 1) if (bi is not None and bi >= 0) else params["iterations"])
+
+            running_mean = float(np.mean(fold_maes))
+            trial.report(running_mean, step=idx)
+            if idx + 1 < len(folds) and trial.should_prune():
+                raise optuna.TrialPruned()
+
+        trial.set_user_attr("best_iteration", int(round(np.mean(best_iters))))
+        return float(np.mean(fold_maes))
+
+    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
+    pruner = optuna.pruners.MedianPruner()
+    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
+
+    eff_timeout = _effective_timeout(timeout)
+    if eff_timeout > 0 and n_trials > 0:
+        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
+    return _extract_best_params(study, default_params, iter_key="iterations")
 
 
 def train_catboost(
@@ -351,16 +583,35 @@ def train_catboost(
     try:
         data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
         y_full = data["y_full"]
+        col_names = data["feature_cols"] + ["horizon_step"]
+
         if np.ptp(y_full) == 0.0:
+            best_params = {
+                "iterations": 100,
+                "learning_rate": 0.05,
+                "depth": 4,
+                "l2_leaf_reg": 3.0,
+                "best_iteration_": 100,
+            }
             delta_pred = np.full(data["h"], float(y_full[0]), dtype=float)
+            fi = _normalize_feature_importances(col_names, np.zeros(len(col_names)))
         else:
             best_params = _optimize_catboost(
-                data["X_t"], data["y_t"], data["X_v"], data["y_v"], n_trials=10, timeout=timeout, seed=seed
+                data["X_t"],
+                data["y_t"],
+                data["X_v"],
+                data["y_v"],
+                n_trials=30,
+                timeout=timeout,
+                seed=seed,
+                cv_folds=data["cv_folds"],
             )
             logger.debug("[Optuna CatBoost] Mejores parámetros: %s", best_params)
 
+            fit_params = {k: v for k, v in best_params.items() if k != "best_iteration_"}
             final_model = CatBoostRegressor(
-                **best_params,
+                **fit_params,
+                border_count=64,
                 random_seed=seed,
                 thread_count=1,
                 verbose=0,
@@ -368,6 +619,7 @@ def train_catboost(
             )
             final_model.fit(data["X_full"], y_full)
             delta_pred = final_model.predict(data["X_pred"])
+            fi = _normalize_feature_importances(col_names, final_model.get_feature_importance())
 
         forecast = data["y_origin"] + delta_pred
         rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
@@ -377,31 +629,57 @@ def train_catboost(
             "rmse": rmse,
             "mae": mae,
             "forecast": forecast.tolist(),
+            "params": best_params,
+            "feature_importances": fi,
         }
     except Exception as e:
         return {"model_name": "CatBoost (Optuna)", "error": str(e)}
 
 
-def _optimize_elasticnet(X_train, y_train, X_val, y_val, n_trials=15, timeout=None, seed: int = 42):
-    """Busca los hiperparámetros óptimos para ElasticNet estandarizado."""
+def _optimize_elasticnet(
+    X_train,
+    y_train,
+    X_val,
+    y_val,
+    n_trials=30,
+    timeout=None,
+    seed: int = 42,
+    cv_folds=None,
+):
+    """Busca hiperparámetros óptimos para ElasticNet estandarizado con TPE reproducible y CV temporal."""
     default_params = {"alpha": 0.01, "l1_ratio": 0.5}
+    folds = cv_folds if cv_folds else [(X_train, y_train, X_val, y_val)]
 
     def objective(trial):
         params = {
-            "alpha": trial.suggest_float("alpha", 1e-5, 10.0, log=True),
+            "alpha": trial.suggest_float("alpha", 1e-4, 10.0, log=True),
             "l1_ratio": trial.suggest_float("l1_ratio", 0.0, 1.0),
             "random_state": seed,
-            "max_iter": 3000,
+            "max_iter": 20000,
+            "tol": 1e-3,
         }
 
-        model = make_pipeline(StandardScaler(), ElasticNet(**params))
-        model.fit(X_train, y_train)
-        preds = model.predict(X_val)
-        return mean_absolute_error(y_val, preds)
+        fold_maes = []
+        for idx, (X_tr, y_tr, X_va, y_va) in enumerate(folds):
+            model = make_pipeline(StandardScaler(), ElasticNet(**params))
+            model.fit(X_tr, y_tr)
+            preds = model.predict(X_va)
+            fold_maes.append(mean_absolute_error(y_va, preds))
 
-    sampler = optuna.samplers.TPESampler(seed=seed)
-    study = optuna.create_study(direction="minimize", sampler=sampler)
-    study.optimize(objective, n_trials=n_trials, timeout=timeout)
+            running_mean = float(np.mean(fold_maes))
+            trial.report(running_mean, step=idx)
+            if idx + 1 < len(folds) and trial.should_prune():
+                raise optuna.TrialPruned()
+
+        return float(np.mean(fold_maes))
+
+    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=8)
+    pruner = optuna.pruners.MedianPruner()
+    study = optuna.create_study(direction="minimize", sampler=sampler, pruner=pruner)
+
+    eff_timeout = _effective_timeout(timeout)
+    if eff_timeout > 0 and n_trials > 0:
+        study.optimize(objective, n_trials=n_trials, timeout=eff_timeout)
     return _extract_best_params(study, default_params)
 
 
@@ -417,13 +695,20 @@ def train_elasticnet(
     try:
         data = _prepare_direct_horizon_splits(df_train, df_test, target_col, horizon)
         best_params = _optimize_elasticnet(
-            data["X_t"], data["y_t"], data["X_v"], data["y_v"], n_trials=15, timeout=timeout, seed=seed
+            data["X_t"],
+            data["y_t"],
+            data["X_v"],
+            data["y_v"],
+            n_trials=30,
+            timeout=timeout,
+            seed=seed,
+            cv_folds=data["cv_folds"],
         )
         logger.debug("[Optuna ElasticNet] Mejores parámetros: %s", best_params)
 
         final_model = make_pipeline(
             StandardScaler(),
-            ElasticNet(**best_params, random_state=seed, max_iter=3000),
+            ElasticNet(**best_params, random_state=seed, max_iter=20000, tol=1e-3),
         )
         final_model.fit(data["X_full"], data["y_full"])
         delta_pred = final_model.predict(data["X_pred"])
@@ -431,11 +716,17 @@ def train_elasticnet(
         forecast = data["y_origin"] + delta_pred
         rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
 
+        col_names = data["feature_cols"] + ["horizon_step"]
+        coefs = final_model.named_steps["elasticnet"].coef_
+        fi = _normalize_feature_importances(col_names, coefs)
+
         return {
             "model_name": "ElasticNet (Optuna)",
             "rmse": rmse,
             "mae": mae,
             "forecast": forecast.tolist(),
+            "params": best_params,
+            "feature_importances": fi,
         }
     except Exception as e:
         return {"model_name": "ElasticNet (Optuna)", "error": str(e)}

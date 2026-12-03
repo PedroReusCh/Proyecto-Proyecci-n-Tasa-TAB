@@ -14,8 +14,9 @@ echo.
 echo --------------------------------------------------------------------
 
 :: 1. Iniciar el Backend (FastAPI) de forma paralela en su propia ventana
+::    (TAB_API_KEY es opcional y no se exige en arranque local)
 echo [1/3] Levantando servidor Backend (FastAPI) en el puerto 8000...
-start "TAB Backend - FastAPI" cmd /k "cd /d "%~dp0" && set PYTHONPATH=%~dp0&& venv\Scripts\activate.bat && uvicorn backend.main:app --port 8000 --app-dir backend"
+start "TAB Backend - FastAPI" cmd /k "cd /d "%~dp0" && set PYTHONPATH=%~dp0&& set TAB_CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173&& venv\Scripts\activate.bat && uvicorn backend.main:app --port 8000 --app-dir backend"
 
 :: 2. Iniciar el Frontend (React + Vite) de forma paralela en su propia ventana
 echo [2/3] Levantando servidor Frontend (React) en el puerto 5173...
