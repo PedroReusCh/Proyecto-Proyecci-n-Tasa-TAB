@@ -1,70 +1,118 @@
-# Proyecto Proyección Tasa TAB (Tasa TAB AutoML Engine v3.0)
+# Proyecto Proyección Tasa TAB (`Tasa TAB AutoML Engine v3.1`)
 
-El **Tasa TAB AutoML Engine** es un motor de Machine Learning de grado financiero diseñado para automatizar y optimizar la proyección de la Tasa Activa Bancaria (TAB) a 360 días y horizontes dinámicos. 
+El **Tasa TAB AutoML Engine** es una plataforma de Machine Learning y MLOps de grado financiero diseñada para automatizar la ingesta de datos, el análisis exploratorio y la proyección multi-horizonte de la Tasa Activa Bancaria (TAB UF 360 días) en Chile.
 
-Este sistema de MLOps integra la recolección automática de datos de series temporales, variables macroeconómicas exógenas (como la TPM y el IPC), ingeniería de características y un torneo de modelos competitivo y concurrente (AutoML) que evalúa y selecciona de manera óptima el mejor algoritmo predictivo para los analistas financieros y de riesgo.
-
----
-
-## 🏗️ Arquitectura y Tecnologías
-
-La plataforma está construida utilizando un desacoplamiento moderno de servicios locales:
-
-*   **Backend (FastAPI & ML Stack):** 
-    *   **FastAPI:** API de alto rendimiento con procesamiento asíncrono.
-    *   **Machine Learning:** Stack completo de Data Science que evalúa simultáneamente 8 modelos competitivos: ARIMA, Prophet, Holt-Winters, XGBoost, LightGBM, Redes Neuronales Keras (LSTM/GRU), N-BEATS (PyTorch) y Random Forest.
-    *   **Concurrencia:** Utiliza `ThreadPoolExecutor` para paralelizar el entrenamiento reduciendo a la mitad los tiempos de respuesta.
-    *   **Caché:** Hash de entradas de datos históricos y parámetros para servir resultados instantáneos (0 ms) ante consultas repetidas.
-*   **Frontend (React, Vite & Recharts):**
-    *   **Vite & React:** Interfaz SPA ágil, responsiva y con estética financiera moderna (Bloomberg-style).
-    *   **Recharts:** Visualización interactiva multicurva y renderizado transparente de cono de incertidumbre (intervalos de confianza).
-    *   **Reactive Logs:** Consola virtual en tiempo real que transmite la progresión y los logs del backend a través de endpoints asíncronos.
+Integra recolección automática de datos desde la *Chilean Benchmarks Facility* (CBF), variables macroeconómicas exógenas (`TPM` e `IPC` desde `mindicador.cl`), ingeniería de características estrictamente causal (**Enfoque A**), un torneo competitivo concurrente de **11 modelos predictivos + `Naive (Benchmark)`**, calibración empírica de intervalos al 95% mediante **Split Conformal** e interpretabilidad (*XAI*).
 
 ---
 
-## ⚡ Características Destacadas de la Versión v3.0
+## 🏗️ Arquitectura Global (Fase 2 — v3.1)
 
-1.  **Entrenamiento Concurrente:** Los modelos del torneo se ejecutan de manera simultánea, minimizando los tiempos de procesamiento locales.
-2.  **Caché Inteligente de Entradas:** Si las variables del dataset histórico (TAB, TPM, IPC) no han cambiado, el motor omite el entrenamiento y devuelve el análisis almacenado al instante.
-3.  **Horizontes Flexibles:** Permite proyecciones dinámicas a **7 días (Corto Plazo), 30 días (Mensual), 90 días (Trimestral) y 180 días (Semestral)** con división temporal adaptativa.
-4.  **Intervalo de Confianza Analítico (95%):** Cono de incertidumbre calculado a partir del MAE del modelo en la fase de testeo:
-    $$\text{Margen}_t = 1.96 \times \text{MAE} \times \sqrt{t + 1}$$
-5.  **Leaderboard Multimodelo:** Tabla interactiva que califica a los algoritmos según su MAE en test e incluye checkboxes para superponer y contrastar múltiples proyecciones en el gráfico principal.
-6.  **Monitoreo Reactivo:** Consola estilizada con auto-scroll en la interfaz para seguir la progresión paso a paso de los procesos de entrenamiento.
+La plataforma desacopla el motor analítico en Python/FastAPI de la interfaz interactiva en React + Vite:
+
+* **Backend (`backend.*` en FastAPI + Stack ML/DL):**
+  * **`backend/config.py`:** Configuración 12-Factor con `pydantic-settings` (`env_prefix="TAB_"`), logging estructurado con trazabilidad `run_id` y rutas configurables (`TAB_DATA_DIR`, `CBF_DOWNLOADS_DIR`, `TAB_CORS_ORIGINS`, `TAB_API_KEY`).
+  * **`backend/main.py`:** Ensamblador FastAPI con ciclo de vida `lifespan` cancelable, inyección de dependencias (`app.state` / `Depends`), autenticación opcional `X-API-Key` y manejo seguro de errores con `error_id`.
+  * **`backend/services/`:** Capa modular de servicios:
+    * `cache_service.py`: `PipelineStateManager` sincronizado con `RLock`, buffer acotado de logs (`MAX_UI_LOGS = 500`) y caché inteligente por firma **SHA-256**.
+    * `pipeline_service.py`: Orquestación de ingesta, EDA, features y torneo con exclusión mutua (`_training_lock`) y cola de reentrenamiento pendiente.
+    * `watcher_service.py`: Vigilancia periódica en segundo plano de descargas locales e ingesta web CBF.
+  * **`backend/data/` y `backend/utils/`:** Ingesta segura validada con `TabRowSchema`/`ExogenousRowSchema`, escrituras atómicas (`file_io.py`), descarga web anti-SSRF con `httpx` (`https` + `cbf.cl`), extracción concurrente de `TPM`/`IPC` y reproducibilidad (`PYTHONHASHSEED=42`).
+  * **`backend/automl/orchestrator.py`:** *Expanding-Window Walk-Forward CV*, ejecución multihilo con timeout global, selección determinista por `mae`, calibración **Split Conformal**, XAI y reentrenamiento al 100% sobre días hábiles bancarios chilenos.
+* **Frontend (`frontend/` en React, Vite & Recharts):**
+  * Arquitectura modular con `apiClient`/`automlService`, hook `useAutoMLPolling`, `ErrorBoundary`, normalizadores/validadores y componentes dedicados (`HeaderControls`, `ForecastChart`, `IngestPanel`, `EdaPanel`, `LeaderboardPanel`, `LiveTerminal`).
+  * Superposición de curvas multimodelo, sombreado de intervalos Split Conformal `[lower, upper]` y extensión futura continua.
 
 ---
 
-## 🚀 Construcción y Ejecución
+## 🧠 Portafolio de Modelos, Enfoque A y Métricas
 
-Selecciona la opción de despliegue que mejor se adapte a tu entorno de trabajo:
+### Modelos en Competencia (`11 modelos` + `Naive (Benchmark)`)
+1. **Estadísticos y Referencia:** `ARIMA` (`SARIMAX` con `TPM`/`IPC`), `Prophet` (regresores `TPM`/`IPC` y días hábiles CL), `Holt-Winters`, `Theta Method` y `Naive (Benchmark)` (`train_naive_persistence`).
+2. **Tabulares y Lineales con Optuna (`n_trials=30`, `TPESampler`, `MedianPruner`):** `XGBoost (Optuna)`, `LightGBM (Optuna)`, `CatBoost (Optuna)` y `ElasticNet (Optuna)` mediante *Direct-Horizon Conditioning*.
+3. **Aprendizaje Profundo (*Deep Learning*):** `N-BEATS (NeuralForecast)` con `scaler_type='robust'`, `LSTM (Keras)` y `LSTM (PyTorch)` con salida vectorial *MIMO* y recorte de gradientes.
 
-### Opción 1: Ejecución Simplificada en Windows (Recomendada / Cero Fricción)
-Ideal para entornos corporativos o locales con restricciones donde no se dispone de permisos de administrador ni de Docker:
-*   **Iniciar Servidores:** Haz doble clic en el archivo [Iniciar_TAB_AutoML.bat](file:///C:/Users/preusc/Documents/Proyecto%20Proyección%20Tasa%20TAB/Iniciar_TAB_AutoML.bat) en el directorio raíz. Iniciará concurrentemente el Backend en el puerto `8000`, el Frontend en el puerto `5173` y desplegará la plataforma directamente en tu navegador web.
-*   **Detener Servidores:** Haz doble clic en el archivo [Detener_TAB_AutoML.bat](file:///C:/Users/preusc/Documents/Proyecto%20Proyección%20Tasa%20TAB/Detener_TAB_AutoML.bat) en la raíz. Buscará y finalizará limpiamente todos los procesos de NodeJS y Python que estén escuchando en los puertos de la plataforma.
+### Principios Metodológicos
+* **Enfoque A Cero-Fuga:** Rezago causal `.shift(1)` en medias y desviaciones móviles, rezago de publicación del `IPC` (`14` días calendario), congelamiento causal de `TPM`/`IPC` al origen $T$, cota causal $t + s < T_{\text{train\_sub}}$ en *Direct-Horizon* y entrenamiento *MIMO* sobre diferencias de primer orden.
+* **Intervalo de Confianza al 95% (Split Conformal):** Cuantiles empíricos por paso de horizonte $s$ calibrados sobre residuales absolutos fuera de muestra de *Walk-Forward CV* (evaluados con esquema *cross-conformal* para reportar `picp_95` y `winkler_score`).
+* **Métricas Financieras:** Selección primaria por **`mae`** (desempate determinista por `rmse` y nombre canónico), acompañada de `mase`, `smape` (%), `directional_accuracy`, `bias`, `picp_95`, `winkler_score` y `winner_xai`.
 
-### Opción 2: Vía Docker (Recomendado con permisos de administrador)
-Si cuentas con Docker instalado y privilegios en el host, levanta los servicios integrados:
+---
+
+## 🌐 Endpoints de la API (`backend/main.py`)
+
+| Método y Ruta | Descripción |
+| :--- | :--- |
+| `GET /` | Verificación básica (`{"message": "AutoML Engine is running"}`). |
+| `GET /health` | Healthcheck real: verifica lectura del CSV histórico, estado del watcher y escritura en disco (`200` / `503`). |
+| `POST /api/data/append-manual` | Ingreso manual (`DD-MM-YYYY` y tasa), deduplicación y reentrenamiento para `?horizon=7..365`. |
+| `POST /api/data/upload-file` | Carga segura de `.csv`, `.xlsx` o `.xls` (máx. `10 MB`, verificación de firma binaria y `TabRowSchema`). |
+| `POST /api/data/import-cbf-excel` | Escaneo manual de la carpeta de descargas configurada (`TAB_DOWNLOADS_DIR` / `CBF_DOWNLOADS_DIR`). |
+| `POST /api/data/sync-cbf-web` | Sincronización directa anti-SSRF con `cbf.cl` vía `httpx`. |
+| `POST /api/automl/start` | Inicia el torneo AutoML en segundo plano de forma atómica (`?horizon=7..365`). |
+| `GET /api/automl/status` | Consulta estado, EDA, scoreboard, intervalos y logs en $O(1)$ sin red externa (`?horizon=` opcional). |
+| `GET /api/automl/history` | Retorna el historial de torneos (`automl_history.json`, hasta 200 entradas). |
+
+> **Seguridad opcional:** Define `TAB_API_KEY` en entorno para exigir la cabecera `X-API-Key` en los endpoints mutantes `POST`. Configura `TAB_CORS_ORIGINS` para restringir orígenes permitidos.
+
+---
+
+## 📦 Requisitos y Dependencias
+
+* **Sistema / Runtime:** Python `3.13+` (entorno virtual `venv`), Node.js `22+` y `npm` (para frontend), o Docker + Docker Compose.
+* **Backend (`requirements.txt`):** FastAPI, Uvicorn, Pandas, NumPy, Scikit-Learn, Statsmodels, Prophet, XGBoost, LightGBM, CatBoost, TensorFlow, PyTorch, NeuralForecast, Optuna, HTTPX, Requests, Pydantic Settings, OpenPyXL, xlrd, BeautifulSoup4, Holidays.
+* **Frontend (`frontend/package.json`):** React `19`, Vite `8`, Recharts `3`, Axios `1`, más Vitest, Testing Library, jsdom y ESLint para calidad.
+
+---
+
+## 🚀 Instalación y Ejecución
+
+### Opción 1: Ejecución Simplificada en Windows (Recomendada para entorno local)
+* **Iniciar Plataforma:** Haz doble clic en `Iniciar_TAB_AutoML.bat`. Levanta el Backend (`uvicorn backend.main:app --port 8000` con `PYTHONHASHSEED=42`), el Frontend (`http://localhost:5173`) y abre el navegador.
+* **Detener Plataforma:** Haz doble clic en `Detener_TAB_AutoML.bat`. Verifica los nombres de proceso (`python.exe`/`uvicorn`/`node.exe`) en los puertos `8000` y `5173` y solicita cierre ordenado previo.
+
+### Opción 2: Contenedores Docker (Backend + Frontend Nginx)
 ```bash
-docker-compose up --build
+docker compose up --build
 ```
-*   El **Frontend** interactivo estará disponible en: `http://localhost:5173`
-*   La **API del Backend** estará disponible en: `http://localhost:8000`
+* **Backend (`Dockerfile.backend`):** Basado en `python:3.13-slim`, ejecuta bajo el usuario no privilegiado **`appuser`**, persiste los archivos mutables en el volumen **`/app/data`** (`TAB_DATA_DIR=/app/data`) e incluye `HEALTHCHECK` contra `/health`.
+* **Frontend (`Dockerfile.frontend` + `frontend/nginx.conf`):** Compila en `node:22-alpine` y sirve estáticos con **Nginx** (`nginx:alpine`) con compresión `gzip`, proxy inverso `/api/` hacia `http://backend:8000/api/`, `client_max_body_size 20m` y cabeceras de seguridad (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`).
+* **Acceso:** Frontend en `http://localhost:5173` y API en `http://localhost:8000`.
 
-### Opción 3: Desarrollo Local Manual
-Si deseas levantar los servidores de manera aislada y depurar en consola:
-*   **Para el Backend (FastAPI):**
-    ```bash
-    cd backend
-    pip install -r ../requirements.txt
-    uvicorn main:app --port 8000 --reload
-    ```
-*   **Para el Frontend (React):**
-    ```bash
-    cd frontend
-    npm install
-    npm run dev
-    ```
+### Opción 3: Instalación y Ejecución Manual Paso a Paso
+1. **Backend:**
+   ```powershell
+   python -m venv venv
+   .\venv\Scripts\python.exe -m pip install -r requirements.txt
+   $env:PYTHONHASHSEED = "42"
+   .\venv\Scripts\uvicorn.exe backend.main:app --port 8000
+   ```
+2. **Frontend:**
+   ```powershell
+   npm --prefix frontend ci
+   npm --prefix frontend run dev
+   ```
+
+---
+
+## 🧪 Pruebas Automatizadas, Cobertura y Linting
+
+* **Backend rápido (sin Prophet/CmdStan en sandbox estándar):**
+  ```powershell
+  .\venv\Scripts\python.exe run_tests.py -k "not prophet"
+  ```
+* **Backend completo con cobertura (`.coveragerc` exige `fail_under = 80` sobre `backend`):**
+  ```powershell
+  .\venv\Scripts\python.exe run_tests.py --cov=backend --cov-report=term-missing
+  # Equivalente directo con pytest --cov:
+  .\venv\Scripts\python.exe -m pytest backend/tests --cov=backend --cov-report=term-missing
+  ```
+* **Frontend (pruebas unitarias, linting estricto y compilación):**
+  ```powershell
+  npm --prefix frontend test
+  npm --prefix frontend run lint
+  npm --prefix frontend run build
+  ```
 
 ---
 
@@ -72,22 +120,29 @@ Si deseas levantar los servidores de manera aislada y depurar en consola:
 
 ```text
 Proyecto Proyección Tasa TAB/
-├── Iniciar_TAB_AutoML.bat    # Script de arranque en Windows (Un clic)
-├── Detener_TAB_AutoML.bat    # Script de apagado en Windows (Un clic)
-├── GEMINI.md                 # Directrices e instrucciones para el Asistente de IA
-├── README.md                 # Manual técnico del usuario y desarrollador (Este archivo)
-├── docker-compose.yml        # Orquestación de contenedores
-├── requirements.txt          # Dependencias de Python
-├── backend/                  # Código del Servidor FastAPI y modelos de ML
-│   ├── main.py               # API REST y endpoints principales
-│   ├── automl/               # Motor del torneo competitivo (orchestrator.py)
-│   └── models/               # Clases y envoltorios de algoritmos (N-BEATS, LSTM, etc.)
-└── frontend/                 # Código de la aplicación de usuario en React + Vite
-    ├── src/                  # Componentes y lógica de App.jsx
-    └── package.json          # Dependencias de npm
+├── Iniciar_TAB_AutoML.bat     # Arranque unificado en Windows (v3.1)
+├── Detener_TAB_AutoML.bat     # Detención ordenada y segura por puerto/proceso (v3.1)
+├── GEMINI.md                  # Reglas operativas, contratos y directrices de IA
+├── README.md                  # Documentación técnica y manual de uso
+├── CHANGELOG.md               # Registro histórico de versiones (Keep a Changelog + SemVer)
+├── .coveragerc                # Configuración de cobertura (source=backend, fail_under=80)
+├── docker-compose.yml         # Orquestación Backend + Frontend Nginx con /app/data
+├── Dockerfile.backend         # Imagen Python 3.13-slim con usuario appuser y HEALTHCHECK
+├── Dockerfile.frontend        # Build Node 22 + distribución Nginx
+├── requirements.txt           # Dependencias Python pineadas
+├── run_tests.py               # Ejecutor de pruebas en entorno aislado
+├── backend/
+│   ├── config.py              # Configuración 12-Factor (Settings) y logging con run_id
+│   ├── main.py                # FastAPI app, lifespan, seguridad HTTP y endpoints
+│   ├── automl/                # Orquestador Walk-Forward CV, Split Conformal y XAI
+│   ├── data/                  # Ingesta local/web anti-SSRF y API exógena mindicador.cl
+│   ├── eda/                   # Pruebas ADF, KPSS, ACF/PACF y correlaciones
+│   ├── features/              # Ingeniería causal de rezagos y medias móviles
+│   ├── models/                # 11 modelos ML/DL/Estadísticos + Naive (Benchmark)
+│   ├── services/              # Servicios modulares (caché, pipeline, watcher)
+│   ├── utils/                 # Escrituras atómicas, esquemas Pydantic y reproducibilidad
+│   └── tests/                 # Suite automatizada Pytest
+└── frontend/
+    ├── nginx.conf             # Proxy /api/, gzip y cabeceras de seguridad
+    └── src/                   # Componentes React, hooks, servicios, validadores y tests Vitest
 ```
-
----
-
-## 📈 Métricas de Evaluación
-El motor evalúa a los candidatos priorizando estrictamente la minimización del **MAE (Mean Absolute Error)** en la muestra de prueba (*test split*), garantizando así desviaciones realistas y coherentes con la volatilidad diaria de los instrumentos financieros de renta fija y tasas bancarias chilenas.

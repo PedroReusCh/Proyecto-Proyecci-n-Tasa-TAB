@@ -37,6 +37,22 @@ LOG_FILE_PATH = _DEFAULT_LOG_FILE_PATH
 MAX_HISTORY_ENTRIES = 200
 _history_lock = threading.RLock()
 
+# Mapa canónico de nombres alineado 1:1 con MODEL_COLORS en frontend/src/constants/models.js
+MODEL_DISPLAY_NAMES: dict[str, str] = {
+    "train_arima": "ARIMA",
+    "train_prophet": "Prophet",
+    "train_holt_winters": "Holt-Winters",
+    "train_theta": "Theta Method",
+    "train_xgboost": "XGBoost (Optuna)",
+    "train_lightgbm": "LightGBM (Optuna)",
+    "train_catboost": "CatBoost (Optuna)",
+    "train_elasticnet": "ElasticNet (Optuna)",
+    "train_nbeats": "N-BEATS (NeuralForecast)",
+    "train_lstm_keras": "LSTM (Keras)",
+    "train_lstm_torch": "LSTM (PyTorch)",
+    "train_naive_persistence": "Naive (Benchmark)",
+}
+
 
 def _resolve_log_file_path() -> str:
     if LOG_FILE_PATH != _DEFAULT_LOG_FILE_PATH:
@@ -138,26 +154,15 @@ def log_tournament_results(
 
 
 def _resolve_model_display_name(model_func) -> str:
-    """Normaliza el nombre del modelo a partir de la función de entrenamiento."""
-    name = model_func.__name__.replace("train_", "").replace("_model", "").upper()
-    if name == "ADVANCED_DL":
-        name = "N-BEATS (NeuralForecast)"
-    elif name == "STATISTICAL_MODELS":
-        name = "ARIMA"
-    elif name == "CATBOOST":
-        name = "CatBoost (Optuna)"
-    elif name == "ELASTICNET":
-        name = "ElasticNet (Optuna)"
-    elif name == "THETA":
-        name = "Theta Method"
-    elif "NAIVE" in name:
-        name = "Naive (Benchmark)"
-
-    if "KERAS" in name:
-        name = "LSTM (Keras)"
-    elif "TORCH" in name:
-        name = "LSTM (PyTorch)"
-    return name
+    """Resuelve el nombre canónico del modelo a partir de MODEL_DISPLAY_NAMES."""
+    func_name = getattr(model_func, "__name__", "")
+    if func_name in MODEL_DISPLAY_NAMES:
+        return MODEL_DISPLAY_NAMES[func_name]
+    for canonical_fn, display_name in MODEL_DISPLAY_NAMES.items():
+        if canonical_fn in func_name:
+            return display_name
+    cleaned = func_name.replace("train_", "").replace("_model", "").strip("_")
+    return cleaned or "Modelo Desconocido"
 
 
 def _compute_financial_metrics(

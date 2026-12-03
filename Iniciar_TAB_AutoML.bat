@@ -1,8 +1,8 @@
 @echo off
-title Iniciar Plataforma TAB AutoML v4.1
+title Iniciar Plataforma TAB AutoML v3.1
 color 0B
 echo ====================================================================
-echo      INICIANDO PLATAFORMA DE PROYECCION TASA TAB AUTOML v4.1
+echo      INICIANDO PLATAFORMA DE PROYECCION TASA TAB AUTOML v3.1
 echo ====================================================================
 echo.
 echo [*] Este script levantara de forma automatica ambos servidores 
