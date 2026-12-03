@@ -34,6 +34,7 @@ def _patch_fast_models(monkeypatch):
         ("train_catboost", "CatBoost (Optuna)"),
         ("train_elasticnet", "ElasticNet (Optuna)"),
         ("train_nbeats", "N-BEATS (NeuralForecast)"),
+        ("train_naive_persistence", "Naive (Benchmark)"),
     ]
     for attr, display in fast_specs:
         monkeypatch.setattr(f"backend.automl.orchestrator.{attr}", _mock_fast(attr, display))

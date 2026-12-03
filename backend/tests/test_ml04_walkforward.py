@@ -32,7 +32,7 @@ def _make_business_df(start: str = "2023-01-02", periods: int = 320) -> pd.DataF
 
 
 def _patch_all_models_with_spy(monkeypatch, failing_retrain_models=None, custom_maes=None):
-    """Parchea los 11 modelos del orquestador registrando llamadas CV y reentrenamiento 100%."""
+    """Parchea los 12 modelos del orquestador registrando llamadas CV y reentrenamiento 100%."""
     failing_retrain_models = set(failing_retrain_models or [])
     custom_maes = dict(custom_maes or {})
     calls = []
@@ -49,6 +49,7 @@ def _patch_all_models_with_spy(monkeypatch, failing_retrain_models=None, custom_
         ("train_nbeats", "N-BEATS (NeuralForecast)", 0.35, False),
         ("train_lstm_keras", "LSTM (Keras)", 0.80, False),
         ("train_lstm_torch", "LSTM (PyTorch)", 0.90, False),
+        ("train_naive_persistence", "Naive (Benchmark)", 0.95, True),
     ]
 
     for attr, display_name, default_mae, is_series in model_attrs:

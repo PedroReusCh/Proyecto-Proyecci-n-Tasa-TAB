@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 import numpy as np
@@ -12,6 +13,8 @@ from tensorflow.keras.callbacks import Callback, EarlyStopping
 from tensorflow.keras.layers import Dense, Dropout, Input, LSTM
 from tensorflow.keras.models import Sequential
 
+logger = logging.getLogger(__name__)
+
 
 class TimeoutCallback(Callback):
     def __init__(self, timeout):
@@ -25,7 +28,7 @@ class TimeoutCallback(Callback):
     def on_batch_end(self, batch, logs=None):
         if self.timeout is not None and (time.time() - self.start_time) > self.timeout:
             self.model.stop_training = True
-            print(f"\n[Timeout] Entrenamiento Keras detenido después de {self.timeout}s")
+            logger.warning("[Timeout] Entrenamiento Keras detenido después de %ss", self.timeout)
 
 
 def _build_mimo_sequences(y: np.ndarray, seq_length: int, horizon: int):
@@ -137,7 +140,7 @@ def train_lstm_keras(
         model.compile(optimizer=optimizer, loss="mean_squared_error")
 
         callbacks = [TimeoutCallback(timeout)] if timeout is not None else []
-        epochs = 20
+        epochs = 30
         fit_kwargs = {
             "epochs": epochs,
             "batch_size": 32,
@@ -149,6 +152,10 @@ def train_lstm_keras(
             fit_kwargs["validation_data"] = (X_val, Y_val_scaled)
             callbacks.append(
                 EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
+            )
+        else:
+            callbacks.append(
+                EarlyStopping(monitor="loss", patience=5, restore_best_weights=True)
             )
 
         model.fit(X_train, Y_train_scaled, **fit_kwargs)

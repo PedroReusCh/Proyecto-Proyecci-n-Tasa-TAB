@@ -47,18 +47,39 @@ def _extract_endog_and_exog(
     return train_s, test_s, exo_df
 
 
+def _extract_convergence_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    """Extrae y deduplica advertencias de convergencia capturadas durante el ajuste."""
+    messages: list[str] = []
+    seen: set[str] = set()
+    for w in caught:
+        cat_name = getattr(w.category, "__name__", str(w.category))
+        msg_text = str(w.message).strip()
+        if "ConvergenceWarning" in cat_name or "converg" in msg_text.lower():
+            formatted = f"{cat_name}: {msg_text}"
+            if formatted not in seen:
+                seen.add(formatted)
+                messages.append(formatted)
+                if len(messages) >= 5:
+                    break
+    return messages
+
+
 def _prepare_statistical_inputs(
     train_series: pd.Series,
     test_series: Optional[pd.Series],
     horizon: Optional[int],
 ) -> tuple[pd.Series, Optional[np.ndarray], int]:
-    """Valida series y normaliza el índice a pasos hábiles ordinales (RangeIndex)."""
+    """Valida series (longitud mínima 20) y normaliza el índice a pasos hábiles ordinales (RangeIndex)."""
     if train_series is None or len(train_series) == 0:
         raise ValueError("La serie de entrenamiento está vacía.")
 
     train_values = np.asarray(train_series, dtype=float)
     if not np.isfinite(train_values).all():
         raise ValueError("La serie de entrenamiento contiene valores no finitos (NaN o Inf).")
+    if len(train_values) < 20:
+        raise ValueError(
+            f"Serie demasiado corta ({len(train_values)} filas; mínimo requerido: 20)."
+        )
 
     if test_series is not None:
         steps = len(test_series)
@@ -97,6 +118,7 @@ def _build_statistical_result(
     test_values: Optional[np.ndarray],
     params: Optional[dict] = None,
     feature_importances: Optional[dict] = None,
+    warnings_list: Optional[list[str]] = None,
 ) -> dict:
     """Construye la respuesta uniforme para backtesting o pronóstico futuro (test_series=None)."""
     forecast_arr = np.asarray(forecast, dtype=float)
@@ -107,6 +129,7 @@ def _build_statistical_result(
         "forecast": forecast_arr.tolist(),
         "params": params or {},
         "feature_importances": feature_importances or {},
+        "warnings": list(warnings_list or []),
     }
     if test_values is None:
         return result
@@ -124,6 +147,7 @@ def train_arima(
     exog_train: Optional[pd.DataFrame] = None,
     exog_test: Optional[pd.DataFrame] = None,
     target_col: str = "Tasa_TAB",
+    timeout: Optional[float] = None,
 ) -> dict:
     """
     Entrena modelo ARIMA / SARIMAX en pasos hábiles ordinales.
@@ -155,11 +179,12 @@ def train_arima(
                 index=future_index,
             )
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
             model = ARIMA(clean_train, exog=exog_fit, order=order)
             fitted = model.fit()
             forecast = fitted.forecast(steps=steps, exog=exog_future)
+        conv_warnings = _extract_convergence_warnings(caught_warnings)
 
         fitted_params_dict = {
             str(k): float(v)
@@ -175,7 +200,12 @@ def train_arima(
         }
         fi = _normalize_exog_importances(exo_cols, fitted_params_dict)
         return _build_statistical_result(
-            "ARIMA", forecast, test_values, params=params_out, feature_importances=fi
+            "ARIMA",
+            forecast,
+            test_values,
+            params=params_out,
+            feature_importances=fi,
+            warnings_list=conv_warnings,
         )
     except Exception as e:
         return {"model_name": "ARIMA", "error": str(e)}
@@ -186,13 +216,14 @@ def train_holt_winters(
     test_series: Optional[Union[pd.Series, pd.DataFrame]] = None,
     horizon: Optional[int] = None,
     target_col: str = "Tasa_TAB",
+    timeout: Optional[float] = None,
 ) -> dict:
     """Entrena suavizado exponencial de Holt-Winters en pasos hábiles ordinales."""
     try:
         train_s, test_s, _ = _extract_endog_and_exog(train_series, test_series, None, target_col)
         clean_train, test_values, steps = _prepare_statistical_inputs(train_s, test_s, horizon)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
             model = ExponentialSmoothing(
                 clean_train,
                 trend="add",
@@ -201,6 +232,7 @@ def train_holt_winters(
             )
             fitted = model.fit()
             forecast = fitted.forecast(steps)
+        conv_warnings = _extract_convergence_warnings(caught_warnings)
 
         params_out = {
             "trend": "add",
@@ -209,7 +241,12 @@ def train_holt_winters(
             "smoothing_trend": float(fitted.params.get("smoothing_trend", 0.0)),
         }
         return _build_statistical_result(
-            "Holt-Winters", forecast, test_values, params=params_out, feature_importances={}
+            "Holt-Winters",
+            forecast,
+            test_values,
+            params=params_out,
+            feature_importances={},
+            warnings_list=conv_warnings,
         )
     except Exception as e:
         return {"model_name": "Holt-Winters", "error": str(e)}
@@ -220,16 +257,18 @@ def train_theta(
     test_series: Optional[Union[pd.Series, pd.DataFrame]] = None,
     horizon: Optional[int] = None,
     target_col: str = "Tasa_TAB",
+    timeout: Optional[float] = None,
 ) -> dict:
     """Entrena modelo Theta Method sobre índice ordinal hábil sin relleno de fines de semana."""
     try:
         train_s, test_s, _ = _extract_endog_and_exog(train_series, test_series, None, target_col)
         clean_train, test_values, steps = _prepare_statistical_inputs(train_s, test_s, horizon)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
             model = ThetaModel(clean_train, deseasonalize=False)
             fitted = model.fit()
             forecast = fitted.forecast(steps)
+        conv_warnings = _extract_convergence_warnings(caught_warnings)
 
         raw_params = getattr(fitted, "params", {})
         if hasattr(raw_params, "to_dict"):
@@ -243,7 +282,39 @@ def train_theta(
             },
         }
         return _build_statistical_result(
-            "Theta Method", forecast, test_values, params=params_out, feature_importances={}
+            "Theta Method",
+            forecast,
+            test_values,
+            params=params_out,
+            feature_importances={},
+            warnings_list=conv_warnings,
         )
     except Exception as e:
         return {"model_name": "Theta Method", "error": str(e)}
+
+
+def train_naive_persistence(
+    train_series: Union[pd.Series, pd.DataFrame],
+    test_series: Optional[Union[pd.Series, pd.DataFrame]] = None,
+    horizon: Optional[int] = None,
+    target_col: str = "Tasa_TAB",
+    timeout: Optional[float] = None,
+) -> dict:
+    """
+    Entrena modelo base de referencia Naive de Persistencia (último valor observado y_T)
+    en pasos hábiles ordinales. Soporta evaluación backtest o modo futuro (test_series=None).
+    """
+    try:
+        train_s, test_s, _ = _extract_endog_and_exog(train_series, test_series, None, target_col)
+        clean_train, test_values, steps = _prepare_statistical_inputs(train_s, test_s, horizon)
+        last_value = float(clean_train.iloc[-1])
+        forecast = np.full(steps, last_value, dtype=float)
+        params_out = {
+            "strategy": "last_value_persistence",
+            "last_value": last_value,
+        }
+        return _build_statistical_result(
+            "Naive (Benchmark)", forecast, test_values, params=params_out, feature_importances={}
+        )
+    except Exception as e:
+        return {"model_name": "Naive (Benchmark)", "error": str(e)}

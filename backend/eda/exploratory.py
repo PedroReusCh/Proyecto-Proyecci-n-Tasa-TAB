@@ -130,11 +130,3 @@ def run_eda(df_tab: pd.DataFrame, df_exo: pd.DataFrame = None) -> dict:
         report["exogenous_correlation"] = {}
 
     return report
-
-
-if __name__ == "__main__":
-    from ingestion import get_tab_data
-
-    df = get_tab_data()
-    print("Test EDA Rápido:")
-    print(run_eda(df.tail(1000)))

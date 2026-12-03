@@ -134,6 +134,7 @@ def test_ml08_deterministic_tiebreak_independent_of_thread_order(monkeypatch, tm
         "train_nbeats",
         "train_lstm_keras",
         "train_lstm_torch",
+        "train_naive_persistence",
     ):
         monkeypatch.setattr(f"backend.automl.orchestrator.{attr}", make_mock(attr, 0.5, 0.6, 0.01))
 

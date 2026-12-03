@@ -65,6 +65,7 @@ def fetch_indicator_year(
     """
     Extrae de forma síncrona la data de un indicador para un año específico desde mindicador.cl.
     """
+    _thread_local.last_fetch_failed = False
     url = f"https://mindicador.cl/api/{indicator}/{year}"
     try:
         if session is not None:
@@ -77,7 +78,10 @@ def fetch_indicator_year(
         if response.status_code == 200:
             data = response.json()
             return data.get("serie", [])
+        _thread_local.last_fetch_failed = True
+        logger.warning("Respuesta HTTP %s extrayendo %s del año %s.", response.status_code, indicator, year)
     except Exception as e:
+        _thread_local.last_fetch_failed = True
         logger.warning("Error extrayendo %s del año %s: %s", indicator, year, e)
     return []
 
@@ -98,18 +102,27 @@ def build_exogenous_features(
     years = list(range(start_year, end_year + 1))
     tasks = [(ind, y) for ind in ("tpm", "ipc") for y in years]
     macro_data: dict[str, list[dict]] = {"tpm": [], "ipc": []}
+    any_failure = False
+
+    def _run_fetch(ind: str, yr: int) -> tuple[list, bool]:
+        _thread_local.last_fetch_failed = False
+        serie_res = fetch_indicator_year(ind, yr)
+        return serie_res, bool(getattr(_thread_local, "last_fetch_failed", False))
 
     if tasks:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
             future_map = {
-                executor.submit(fetch_indicator_year, ind, y): (ind, y)
+                executor.submit(_run_fetch, ind, y): (ind, y)
                 for ind, y in tasks
             }
             for fut in concurrent.futures.as_completed(future_map):
                 ind, yr = future_map[fut]
                 try:
-                    serie = fut.result()
+                    serie, failed = fut.result()
+                    if failed:
+                        any_failure = True
                 except Exception as exc:
+                    any_failure = True
                     logger.warning("Fallo consultando %s (%s): %s", ind, yr, exc)
                     continue
 
@@ -150,6 +163,7 @@ def build_exogenous_features(
         # Rellenar últimos datos vacíos propagando únicamente hacia adelante (sin look-ahead)
         df_exogenous = df_exogenous.ffill()
 
+    df_exogenous.attrs["exogenous_degraded"] = bool(any_failure or (bool(tasks) and df_exogenous.empty))
     return df_exogenous
 
 
@@ -167,7 +181,9 @@ def get_cached_exogenous_data(
         if entry is not None:
             ts, cached_df = entry
             if (now - ts) < ttl_seconds:
-                return cached_df.copy()
+                out = cached_df.copy()
+                out.attrs["exogenous_degraded"] = False
+                return out
             _exo_cache.pop(cache_key, None)
     return None
 
@@ -192,7 +208,8 @@ def get_exogenous_data(
         end_year=end_year,
         ipc_publication_lag_days=ipc_publication_lag_days,
     )
-    if not df.empty:
+    degraded = bool(df.attrs.get("exogenous_degraded", False))
+    if not df.empty and not degraded:
         cache_key = (int(start_year), int(end_year), int(ipc_publication_lag_days), id(requests.get))
         with _exo_cache_lock:
             _exo_cache[cache_key] = (time.monotonic(), df.copy())
@@ -200,6 +217,6 @@ def get_exogenous_data(
 
 
 if __name__ == "__main__":
-    print("Extrayendo external data desde Mindicador...")
+    logger.info("Extrayendo external data desde Mindicador...")
     df_exo = get_exogenous_data(2023)
-    print(df_exo.tail())
+    logger.info("Registros exógenos extraídos: %d", len(df_exo))

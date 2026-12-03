@@ -8,21 +8,42 @@ from pathlib import Path
 import tempfile
 import threading
 import re
-from typing import Optional
+from typing import Optional, Union
 from urllib.parse import urljoin, urlparse
 import httpx
 import pandas as pd
 from datetime import datetime
-from backend.data.ingestion import CSV_PATH, _csv_lock
+from backend.config import get_settings
+from backend.data import ingestion as ingestion_mod
+from backend.data.ingestion import _csv_lock
 from backend.utils.schemas import TabRowSchema
 from backend.utils.file_io import atomic_write_text, atomic_write_json, backup_corrupt_file
 
 logger = logging.getLogger(__name__)
 
-PROCESSED_REGISTRY_FILE = os.path.join(os.path.dirname(CSV_PATH), "processed_downloads.json")
+_DEFAULT_CSV_PATH = ingestion_mod._DEFAULT_CSV_PATH
+CSV_PATH = _DEFAULT_CSV_PATH
+_DEFAULT_REGISTRY_FILE = str(get_settings().registry_file_path)
+PROCESSED_REGISTRY_FILE = _DEFAULT_REGISTRY_FILE
 _registry_lock = threading.RLock()
 ALLOWED_CBF_HOSTS = {"cbf.cl", "www.cbf.cl"}
 MAX_CBF_EXCEL_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
+def _resolve_csv_path(csv_path: Optional[Union[str, Path]] = None) -> str:
+    if csv_path is not None:
+        return str(csv_path)
+    if CSV_PATH != _DEFAULT_CSV_PATH:
+        return CSV_PATH
+    return ingestion_mod.resolve_csv_path()
+
+
+def _resolve_registry_path(registry_path: Optional[Union[str, Path]] = None) -> str:
+    if registry_path is not None:
+        return str(registry_path)
+    if PROCESSED_REGISTRY_FILE != _DEFAULT_REGISTRY_FILE:
+        return PROCESSED_REGISTRY_FILE
+    return str(get_settings().registry_file_path)
 
 
 def validate_tab_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
@@ -60,8 +81,6 @@ def validate_tab_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
             fecha_val = record["Fecha"]
             fecha_date = fecha_val.date() if hasattr(fecha_val, "date") else fecha_val
             tasa_val = float(record["Tasa_TAB"])
-            if not math.isfinite(tasa_val) or tasa_val > 100.0:
-                continue
             row = TabRowSchema(Fecha=fecha_date, Tasa_TAB=tasa_val)
             validated_rows.append({"Fecha": pd.Timestamp(row.Fecha), "Tasa_TAB": float(row.Tasa_TAB)})
         except Exception:
@@ -78,15 +97,15 @@ def _resolve_downloads_dir(downloads_dir: Optional[str] = None) -> Optional[Path
     """
     Resuelve la carpeta de descargas de forma portable sin rutas personales hardcodeadas:
     1) parámetro explícito downloads_dir,
-    2) variable de entorno CBF_DOWNLOADS_DIR,
+    2) Settings (TAB_DOWNLOADS_DIR / CBF_DOWNLOADS_DIR),
     3) Path.home() / 'Downloads' si existe.
     """
     if downloads_dir is not None and str(downloads_dir).strip():
         return Path(str(downloads_dir).strip())
 
-    env_dir = (os.environ.get("CBF_DOWNLOADS_DIR") or "").strip()
-    if env_dir:
-        return Path(env_dir)
+    cfg_dir = get_settings().downloads_dir
+    if cfg_dir is not None and str(cfg_dir).strip():
+        return Path(cfg_dir)
 
     default_dir = Path.home() / "Downloads"
     if os.path.exists(str(default_dir)):
@@ -103,9 +122,13 @@ def _compute_file_sha256(file_path: str | Path) -> str:
     return hasher.hexdigest()
 
 
-def check_and_import_local_downloads(downloads_dir: Optional[str] = None) -> tuple:
+def check_and_import_local_downloads(
+    downloads_dir: Optional[str] = None,
+    csv_path: Optional[Union[str, Path]] = None,
+    registry_path: Optional[Union[str, Path]] = None,
+) -> tuple:
     """
-    Escanea la carpeta de Descargas configurada (downloads_dir, CBF_DOWNLOADS_DIR o ~/Downloads)
+    Escanea la carpeta de Descargas configurada (downloads_dir, TAB_DOWNLOADS_DIR, CBF_DOWNLOADS_DIR o ~/Downloads)
     buscando archivos que coincidan con 'Tasas-TAB-TADO-Historicas-*.xlsx'.
     Usa el hash SHA-256 binario del archivo en processed_downloads.json para evitar reimportar
     duplicados (incluso con distinto nombre/mtime) y procesa todos los archivos nuevos en orden
@@ -124,15 +147,16 @@ def check_and_import_local_downloads(downloads_dir: Optional[str] = None) -> tup
 
     # Orden cronológico ascendente para que los archivos más recientes prevalezcan al final
     files.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+    target_registry = _resolve_registry_path(registry_path)
 
     with _registry_lock:
         registry = {}
-        if os.path.exists(PROCESSED_REGISTRY_FILE):
+        if os.path.exists(target_registry):
             try:
-                with open(PROCESSED_REGISTRY_FILE, "r", encoding="utf-8") as f:
+                with open(target_registry, "r", encoding="utf-8") as f:
                     registry = json.load(f)
             except json.JSONDecodeError:
-                backup_corrupt_file(PROCESSED_REGISTRY_FILE)
+                backup_corrupt_file(target_registry)
                 registry = {}
             except Exception:
                 registry = {}
@@ -152,10 +176,10 @@ def check_and_import_local_downloads(downloads_dir: Optional[str] = None) -> tup
 
             try:
                 df = parse_cbf_excel(file_path)
-                net_added = append_and_deduplicate(df)
+                net_added = append_and_deduplicate(df, csv_path=csv_path)
 
                 registry[file_hash] = True
-                atomic_write_json(PROCESSED_REGISTRY_FILE, registry, indent=4)
+                atomic_write_json(target_registry, registry, indent=4)
 
                 last_processed_file = file_path
                 total_net_added += int(net_added)
@@ -168,7 +192,11 @@ def check_and_import_local_downloads(downloads_dir: Optional[str] = None) -> tup
         return last_processed_file, total_net_added
 
 
-def append_and_deduplicate(new_df: pd.DataFrame, return_discarded: bool = False):
+def append_and_deduplicate(
+    new_df: pd.DataFrame,
+    return_discarded: bool = False,
+    csv_path: Optional[Union[str, Path]] = None,
+):
     """
     Combina nuevos datos con el archivo CSV histórico de forma thread-safe y atómica.
     Valida todas las filas nuevas con TabRowSchema, elimina registros duplicados de fecha
@@ -176,12 +204,13 @@ def append_and_deduplicate(new_df: pd.DataFrame, return_discarded: bool = False)
     Retorna el número de nuevos registros netos agregados o actualizados (o tupla (net_added, discarded)
     si return_discarded=True).
     """
+    target_csv = _resolve_csv_path(csv_path)
     with _csv_lock:
-        if not os.path.exists(CSV_PATH):
-            raise FileNotFoundError(f"No se encontró el archivo histórico base en: {CSV_PATH}")
+        if not os.path.exists(target_csv):
+            raise FileNotFoundError(f"No se encontró el archivo histórico base en: {target_csv}")
 
         # 1. Cargar el histórico existente de forma robusta
-        historical_df = pd.read_csv(CSV_PATH, sep=';', decimal=',', encoding='utf-8')
+        historical_df = pd.read_csv(target_csv, sep=';', decimal=',', encoding='utf-8')
         historical_df.columns = ['Fecha', 'Tasa_TAB']
         historical_df['Fecha'] = pd.to_datetime(historical_df['Fecha'], format='%d-%m-%Y', errors='coerce')
         historical_df['Tasa_TAB'] = pd.to_numeric(historical_df['Tasa_TAB'], errors='coerce')
@@ -212,7 +241,7 @@ def append_and_deduplicate(new_df: pd.DataFrame, return_discarded: bool = False)
         output_df['Fecha'] = output_df['Fecha'].dt.strftime('%d-%m-%Y')
 
         csv_payload = output_df.to_csv(sep=';', decimal=',', index=False, encoding='utf-8')
-        atomic_write_text(CSV_PATH, csv_payload, encoding='utf-8')
+        atomic_write_text(target_csv, csv_payload, encoding='utf-8')
 
         net_added = final_count - initial_count
         return (net_added, discarded) if return_discarded else net_added
@@ -289,7 +318,7 @@ def _http_get_cbf_safely(
     raise RuntimeError("Demasiadas redirecciones al consultar el portal oficial de la CBF.")
 
 
-def sync_cbf_historical_data_from_web() -> int:
+def sync_cbf_historical_data_from_web(csv_path: Optional[Union[str, Path]] = None) -> int:
     """
     Se conecta al portal oficial de la CBF de manera multiplataforma vía httpx,
     valida estrictamente esquema HTTPS y dominio permitido (anti-SSRF),
@@ -376,7 +405,7 @@ def sync_cbf_historical_data_from_web() -> int:
             tmp_excel.flush()
 
         df = parse_cbf_excel(temp_excel_path)
-        net_added = append_and_deduplicate(df)
+        net_added = append_and_deduplicate(df, csv_path=csv_path)
         return net_added
     finally:
         if temp_excel_path and os.path.exists(temp_excel_path):

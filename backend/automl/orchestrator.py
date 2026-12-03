@@ -1,42 +1,97 @@
+import contextvars
+import importlib
 import inspect
 import json
+import logging
 import math
 import os
-import sys
 import threading
 from datetime import datetime
 
+import holidays
 import numpy as np
 import pandas as pd
 
-# Asegurar importe local
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from models.statistical_models import train_arima, train_holt_winters, train_theta
-from models.prophet_model import train_prophet, _generate_chilean_business_days
-from models.boost_models import train_xgboost, train_lightgbm, train_catboost, train_elasticnet
-from models.advanced_dl import train_nbeats
-from models.lstm_keras import train_lstm_keras
-from models.lstm_torch import train_lstm_torch
+from backend.config import get_settings
 from backend.utils.file_io import atomic_write_json, backup_corrupt_file
 from backend.utils.reproducibility import set_global_seed
 
-LOG_FILE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "automl_history.json",
-)
+logger = logging.getLogger(__name__)
+
+# Placeholders para lazy-import compatible con monkeypatch en pruebas
+train_arima = None
+train_holt_winters = None
+train_theta = None
+train_naive_persistence = None
+train_prophet = None
+train_xgboost = None
+train_lightgbm = None
+train_catboost = None
+train_elasticnet = None
+train_nbeats = None
+train_lstm_keras = None
+train_lstm_torch = None
+
+_DEFAULT_LOG_FILE_PATH = str(get_settings().history_file_path)
+LOG_FILE_PATH = _DEFAULT_LOG_FILE_PATH
+MAX_HISTORY_ENTRIES = 200
 _history_lock = threading.RLock()
+
+
+def _resolve_log_file_path() -> str:
+    if LOG_FILE_PATH != _DEFAULT_LOG_FILE_PATH:
+        return LOG_FILE_PATH
+    return str(get_settings().history_file_path)
+
+
+def _generate_chilean_business_days(last_date: pd.Timestamp, horizon: int) -> pd.DatetimeIndex:
+    """Genera exactamente `horizon` días hábiles bancarios chilenos posteriores a `last_date`."""
+    cl_holidays = holidays.country_holidays("CL")
+    dates = []
+    cur = pd.Timestamp(last_date).normalize() + pd.Timedelta(days=1)
+    while len(dates) < horizon:
+        if cur.weekday() < 5 and cur.date() not in cl_holidays:
+            dates.append(cur)
+        cur += pd.Timedelta(days=1)
+    return pd.DatetimeIndex(dates)
+
+
+def _load_model_specs(has_exog_cols: bool) -> list[dict]:
+    """Carga perezosamente los módulos de modelos para evitar importar DL/Prophet en tiempo de import."""
+    registry = [
+        ("train_arima", "backend.models.statistical_models", "df" if has_exog_cols else "series"),
+        ("train_prophet", "backend.models.prophet_model", "df"),
+        ("train_holt_winters", "backend.models.statistical_models", "series"),
+        ("train_theta", "backend.models.statistical_models", "series"),
+        ("train_xgboost", "backend.models.boost_models", "df"),
+        ("train_lightgbm", "backend.models.boost_models", "df"),
+        ("train_catboost", "backend.models.boost_models", "df"),
+        ("train_elasticnet", "backend.models.boost_models", "df"),
+        ("train_nbeats", "backend.models.advanced_dl", "df"),
+        ("train_lstm_keras", "backend.models.lstm_keras", "df"),
+        ("train_lstm_torch", "backend.models.lstm_torch", "df"),
+        ("train_naive_persistence", "backend.models.statistical_models", "series"),
+    ]
+    specs = []
+    for attr_name, module_path, input_type in registry:
+        func = globals().get(attr_name)
+        if func is None:
+            module = importlib.import_module(module_path)
+            func = getattr(module, attr_name)
+        specs.append({"func": func, "input_type": input_type})
+    return specs
 
 
 def get_tournament_history():
     """Retorna el historial completo de torneos desde el archivo JSON persistente de forma thread-safe."""
+    target_path = _resolve_log_file_path()
     with _history_lock:
-        if os.path.exists(LOG_FILE_PATH):
+        if os.path.exists(target_path):
             try:
-                with open(LOG_FILE_PATH, "r", encoding="utf-8") as f:
+                with open(target_path, "r", encoding="utf-8") as f:
                     return json.load(f)
             except json.JSONDecodeError:
-                backup_corrupt_file(LOG_FILE_PATH)
+                backup_corrupt_file(target_path)
                 return []
             except Exception:
                 return []
@@ -68,14 +123,18 @@ def log_tournament_results(
         "scoreboard": scoreboard,
     }
 
+    target_path = _resolve_log_file_path()
+    max_entries = max(1, int(get_settings().max_history_entries))
     with _history_lock:
         history = get_tournament_history()
         history.append(log_entry)
+        if len(history) > max_entries:
+            history = history[-max_entries:]
 
         try:
-            atomic_write_json(LOG_FILE_PATH, history, indent=4, ensure_ascii=False)
+            atomic_write_json(target_path, history, indent=4, ensure_ascii=False)
         except Exception as e:
-            print(f"Error escribiendo el log del torneo: {e}")
+            logger.error("Error escribiendo el log del torneo: %s", e)
 
 
 def _resolve_model_display_name(model_func) -> str:
@@ -91,12 +150,57 @@ def _resolve_model_display_name(model_func) -> str:
         name = "ElasticNet (Optuna)"
     elif name == "THETA":
         name = "Theta Method"
+    elif "NAIVE" in name:
+        name = "Naive (Benchmark)"
 
     if "KERAS" in name:
         name = "LSTM (Keras)"
     elif "TORCH" in name:
         name = "LSTM (PyTorch)"
     return name
+
+
+def _compute_financial_metrics(
+    y_train: np.ndarray,
+    y_test: np.ndarray,
+    forecast: np.ndarray,
+    mae_override: float,
+) -> dict[str, float]:
+    """
+    Calcula métricas financieras integrales fuera de muestra:
+    MASE (con guarda si mae_naive_in_sample == 0), sMAPE (%),
+    Directional Accuracy (incluyendo 0.0 == 0.0) y Bias medio.
+    """
+    if len(y_train) >= 2:
+        mae_naive_in_sample = float(np.mean(np.abs(np.diff(y_train))))
+    else:
+        mae_naive_in_sample = 0.0
+
+    if not np.isfinite(mae_naive_in_sample) or mae_naive_in_sample <= 1e-12:
+        mase = 0.0 if mae_override <= 1e-12 else float(mae_override / 1e-8)
+    else:
+        mase = float(mae_override / mae_naive_in_sample)
+
+    denom = np.abs(y_test) + np.abs(forecast)
+    smape_terms = np.where(denom > 1e-12, (2.0 * np.abs(y_test - forecast)) / denom, 0.0)
+    smape = float(100.0 * np.mean(smape_terms))
+
+    y_last = float(y_train[-1])
+    prev_true = np.concatenate(([y_last], y_test[:-1]))
+    prev_pred = np.concatenate(([y_last], forecast[:-1]))
+    delta_true = y_test - prev_true
+    delta_pred = forecast - prev_pred
+    delta_true = np.where(np.abs(delta_true) <= 1e-12, 0.0, delta_true)
+    delta_pred = np.where(np.abs(delta_pred) <= 1e-12, 0.0, delta_pred)
+    directional_accuracy = float(np.mean(np.sign(delta_pred) == np.sign(delta_true)))
+
+    bias = float(np.mean(forecast - y_test))
+    return {
+        "mase": mase,
+        "smape": smape,
+        "directional_accuracy": directional_accuracy,
+        "bias": bias,
+    }
 
 
 def _func_accepts_kwarg(func, kwarg_name: str) -> bool:
@@ -259,9 +363,10 @@ def run_automl_tournament(
 
     n_total = len(df_engineered)
     h = int(horizon)
-    if h <= 0 or n_total <= h:
+    min_operational_rows = h + 20
+    if h <= 0 or n_total < min_operational_rows:
         raise ValueError(
-            f"Serie insuficiente ({n_total} filas) para evaluar el horizonte solicitado ({h})."
+            f"Serie insuficiente ({n_total} filas) para evaluar el horizonte solicitado ({h}); mínimo operativo: {min_operational_rows} filas."
         )
 
     # Regla de pliegues Expanding-Window Walk-Forward CV con reducción adaptativa
@@ -293,6 +398,8 @@ def run_automl_tournament(
         try:
             res = model_func(*args, **kwargs)
             res["model_name"] = name
+            for w_msg in res.get("warnings") or []:
+                _safe_log(f"⚠️ [Convergencia] {name}: {w_msg}")
             if "error" in res:
                 _safe_log(f"❌ [Modelo] {name} finalizó con error: {res['error']}")
             else:
@@ -305,19 +412,7 @@ def run_automl_tournament(
             return {"model_name": name, "error": str(e)}
 
     has_exog_cols = any(c in df_engineered.columns for c in ("TPM", "IPC"))
-    model_specs = [
-        {"func": train_arima, "input_type": "df" if has_exog_cols else "series"},
-        {"func": train_prophet, "input_type": "df"},
-        {"func": train_holt_winters, "input_type": "series"},
-        {"func": train_theta, "input_type": "series"},
-        {"func": train_xgboost, "input_type": "df"},
-        {"func": train_lightgbm, "input_type": "df"},
-        {"func": train_catboost, "input_type": "df"},
-        {"func": train_elasticnet, "input_type": "df"},
-        {"func": train_nbeats, "input_type": "df"},
-        {"func": train_lstm_keras, "input_type": "df"},
-        {"func": train_lstm_torch, "input_type": "df"},
-    ]
+    model_specs = _load_model_specs(has_exog_cols)
 
     # Diccionario por nombre normalizado -> mapa fold_idx -> resultado
     fold_results_by_model: dict[str, dict[int, dict]] = {}
@@ -338,7 +433,7 @@ def run_automl_tournament(
             f"🔁 [Walk-Forward CV] Pliegue {fold_idx + 1}/{k_eff}: train={len(df_train_k)} filas, test={len(df_test_k)} filas."
         )
 
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=11)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(model_specs))
         timed_out = False
         try:
             future_to_name = {}
@@ -352,7 +447,8 @@ def run_automl_tournament(
                     kwargs["timeout"] = timeout
                 if _func_accepts_kwarg(func, "seed"):
                     kwargs["seed"] = seed
-                fut = executor.submit(run_safe, func, *args, **kwargs)
+                ctx = contextvars.copy_context()
+                fut = executor.submit(ctx.run, run_safe, func, *args, **kwargs)
                 future_to_name[fut] = display_name
 
             try:
@@ -374,7 +470,16 @@ def run_automl_tournament(
                         and len(res["forecast"]) == len(df_test_k)
                     ):
                         m_name = res["model_name"]
-                        fold_results_by_model.setdefault(m_name, {})[fold_idx] = res
+                        y_train_arr = series_train_k.to_numpy(dtype=float)
+                        y_test_arr = series_test_k.to_numpy(dtype=float)
+                        forecast_arr = np.asarray(res["forecast"], dtype=float)
+                        if np.all(np.isfinite(forecast_arr)):
+                            fin_metrics = _compute_financial_metrics(
+                                y_train_arr, y_test_arr, forecast_arr, float(res["mae"])
+                            )
+                            res = dict(res)
+                            res.update(fin_metrics)
+                            fold_results_by_model.setdefault(m_name, {})[fold_idx] = res
             except concurrent.futures.TimeoutError:
                 timed_out = True
                 pending_names = [name for fut, name in future_to_name.items() if not fut.done()]
@@ -398,12 +503,20 @@ def run_automl_tournament(
         valid_folds = [folds_map[idx] for idx in sorted(folds_map)]
         avg_mae = float(np.mean([r["mae"] for r in valid_folds]))
         avg_rmse = float(np.mean([r["rmse"] for r in valid_folds]))
+        avg_mase = float(np.mean([r["mase"] for r in valid_folds]))
+        avg_smape = float(np.mean([r["smape"] for r in valid_folds]))
+        avg_da = float(np.mean([r["directional_accuracy"] for r in valid_folds]))
+        avg_bias = float(np.mean([r["bias"] for r in valid_folds]))
         last_res = folds_map[last_fold_idx]
         aggregated_results.append(
             {
                 "model_name": m_name,
                 "mae": avg_mae,
                 "rmse": avg_rmse,
+                "mase": avg_mase,
+                "smape": avg_smape,
+                "directional_accuracy": avg_da,
+                "bias": avg_bias,
                 "params": dict(last_res.get("params") or {}),
                 "feature_importances": dict(last_res.get("feature_importances") or {}),
                 "last_forecast": [float(v) for v in last_res["forecast"]],
@@ -438,6 +551,10 @@ def run_automl_tournament(
     winner_metrics = {
         "rmse": winner_entry["rmse"],
         "mae": winner_entry["mae"],
+        "mase": winner_entry["mase"],
+        "smape": winner_entry["smape"],
+        "directional_accuracy": winner_entry["directional_accuracy"],
+        "bias": winner_entry["bias"],
         "picp_95": picp_95,
         "winkler_score": winkler_score,
     }
@@ -447,7 +564,15 @@ def run_automl_tournament(
     }
 
     scoreboard = [
-        {"model": r["model_name"], "mae": r["mae"], "rmse": r["rmse"]}
+        {
+            "model": r["model_name"],
+            "mae": r["mae"],
+            "rmse": r["rmse"],
+            "mase": r["mase"],
+            "smape": r["smape"],
+            "directional_accuracy": r["directional_accuracy"],
+            "bias": r["bias"],
+        }
         for r in aggregated_results
     ]
 
@@ -507,6 +632,8 @@ def run_automl_tournament(
                 and len(res_fut["forecast"]) == h
                 and np.all(np.isfinite(res_fut["forecast"]))
             ):
+                for w_msg in res_fut.get("warnings") or []:
+                    _safe_log(f"⚠️ [Convergencia] {c_name} (futuro): {w_msg}")
                 future_forecast = [float(v) for v in res_fut["forecast"]]
                 _safe_log(f"✅ [Futuro] Pronóstico futuro generado con {c_name} ({h} días hábiles).")
                 break
@@ -571,16 +698,11 @@ def run_automl_tournament(
 
 
 if __name__ == "__main__":
-    from data.ingestion import get_tab_data
-    from features.engineering import build_features
+    from backend.data.ingestion import get_tab_data
+    from backend.features.engineering import build_features
 
     df_raw = get_tab_data()
     df_feats = build_features(df_raw.tail(1000))
 
     torneo = run_automl_tournament(df_feats)
-    print("============== GANADOR DEL TORNEO AUTOML ==============")
-    print(f"Modelo Ganador: {torneo['winner']}")
-    print(f"MAE: {torneo['winner_metrics']['mae']:.4f}")
-    print("Mejores Puntajes:")
-    for score in torneo["scoreboard"]:
-        print(f" - {score['model']}: MAE {score['mae']:.4f}")
+    logger.info("Ganador del torneo AutoML: %s (MAE: %.4f)", torneo["winner"], torneo["winner_metrics"]["mae"])
