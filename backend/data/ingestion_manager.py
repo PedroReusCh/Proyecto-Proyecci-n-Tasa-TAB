@@ -1,13 +1,71 @@
 import os
 import glob
 import json
-import subprocess
+import math
+import tempfile
+import threading
 import re
+from urllib.parse import urljoin, urlparse
+import httpx
 import pandas as pd
 from datetime import datetime
-from backend.data.ingestion import CSV_PATH
+from backend.data.ingestion import CSV_PATH, _csv_lock
+from backend.utils.schemas import TabRowSchema
+from backend.utils.file_io import atomic_write_text, atomic_write_json, backup_corrupt_file
 
 PROCESSED_REGISTRY_FILE = os.path.join(os.path.dirname(CSV_PATH), "processed_downloads.json")
+_registry_lock = threading.RLock()
+ALLOWED_CBF_HOSTS = {"cbf.cl", "www.cbf.cl"}
+MAX_CBF_EXCEL_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
+def validate_tab_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """
+    Valida y normaliza un DataFrame con columnas ['Fecha', 'Tasa_TAB'] usando TabRowSchema.
+    Retorna (DataFrame válido, cantidad de filas descartadas).
+    """
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["Fecha", "Tasa_TAB"]), 0
+
+    work = df.copy()
+    if "Fecha" not in work.columns or "Tasa_TAB" not in work.columns:
+        raise ValueError("El DataFrame debe contener las columnas 'Fecha' y 'Tasa_TAB'.")
+
+    # Normalizar fechas (soportando datetime, DD-MM-YYYY y YYYY-MM-DD)
+    if not pd.api.types.is_datetime64_any_dtype(work["Fecha"]):
+        parsed_dmy = pd.to_datetime(work["Fecha"], format="%d-%m-%Y", errors="coerce")
+        missing_mask = parsed_dmy.isna()
+        if missing_mask.any():
+            parsed_iso = pd.to_datetime(work.loc[missing_mask, "Fecha"], errors="coerce")
+            parsed_dmy = parsed_dmy.fillna(parsed_iso)
+        work["Fecha"] = parsed_dmy
+
+    # Normalizar tasa numérica (soportando coma decimal si viene como texto)
+    if work["Tasa_TAB"].dtype == object:
+        work["Tasa_TAB"] = work["Tasa_TAB"].astype(str).str.replace(",", ".", regex=False)
+    work["Tasa_TAB"] = pd.to_numeric(work["Tasa_TAB"], errors="coerce")
+
+    total_rows = len(work)
+    work = work.dropna(subset=["Fecha", "Tasa_TAB"])
+
+    validated_rows = []
+    for record in work.to_dict("records"):
+        try:
+            fecha_val = record["Fecha"]
+            fecha_date = fecha_val.date() if hasattr(fecha_val, "date") else fecha_val
+            tasa_val = float(record["Tasa_TAB"])
+            if not math.isfinite(tasa_val) or tasa_val > 100.0:
+                continue
+            row = TabRowSchema(Fecha=fecha_date, Tasa_TAB=tasa_val)
+            validated_rows.append({"Fecha": pd.Timestamp(row.Fecha), "Tasa_TAB": float(row.Tasa_TAB)})
+        except Exception:
+            continue
+
+    discarded = total_rows - len(validated_rows)
+    if not validated_rows:
+        return pd.DataFrame(columns=["Fecha", "Tasa_TAB"]), discarded
+
+    return pd.DataFrame(validated_rows), discarded
 
 def check_and_import_local_downloads() -> tuple:
     """
@@ -36,79 +94,82 @@ def check_and_import_local_downloads() -> tuple:
     size = os.path.getsize(newest_file)
     file_key = f"{newest_file}_{mtime}_{size}"
 
-    # Cargar registro de archivos ya procesados
-    registry = {}
-    if os.path.exists(PROCESSED_REGISTRY_FILE):
+    # Cargar registro de archivos ya procesados de forma thread-safe
+    with _registry_lock:
+        registry = {}
+        if os.path.exists(PROCESSED_REGISTRY_FILE):
+            try:
+                with open(PROCESSED_REGISTRY_FILE, "r", encoding="utf-8") as f:
+                    registry = json.load(f)
+            except json.JSONDecodeError:
+                backup_corrupt_file(PROCESSED_REGISTRY_FILE)
+                registry = {}
+            except Exception:
+                registry = {}
+
+        if registry.get(file_key):
+            # Archivo ya procesado previamente
+            return None, 0
+
+        # Procesar archivo
         try:
-            with open(PROCESSED_REGISTRY_FILE, "r", encoding="utf-8") as f:
-                registry = json.load(f)
-        except Exception:
-            pass
+            df = parse_cbf_excel(newest_file)
+            net_added = append_and_deduplicate(df)
 
-    if registry.get(file_key):
-        # Archivo ya procesado previamente
-        return None, 0
+            # Guardar en registro atómicamente para evitar bucles de lectura
+            registry[file_key] = True
+            atomic_write_json(PROCESSED_REGISTRY_FILE, registry, indent=4)
 
-    # Procesar archivo
-    try:
-        df = parse_cbf_excel(newest_file)
-        net_added = append_and_deduplicate(df)
-
-        # Guardar en registro para evitar bucles de lectura
-        registry[file_key] = True
-        with open(PROCESSED_REGISTRY_FILE, "w", encoding="utf-8") as f:
-            json.dump(registry, f, indent=4)
-
-        return newest_file, net_added
-    except Exception as e:
-        print(f"Error procesando archivo detectado en Descargas: {e}")
-        return newest_file, -1
+            return newest_file, net_added
+        except Exception as e:
+            print(f"Error procesando archivo detectado en Descargas: {e}")
+            return newest_file, -1
 
 
 def append_and_deduplicate(new_df: pd.DataFrame) -> int:
     """
-    Combina nuevos datos con el archivo CSV histórico.
+    Combina nuevos datos con el archivo CSV histórico de forma thread-safe y atómica.
     Elimina registros duplicados de fecha, conservando la versión más reciente del dato (nueva data),
     ordena cronológicamente, y guarda de vuelta en el formato original de Excel del CSV.
     Retorna el número de nuevos registros netos agregados o actualizados.
     """
-    if not os.path.exists(CSV_PATH):
-        raise FileNotFoundError(f"No se encontró el archivo histórico base en: {CSV_PATH}")
+    with _csv_lock:
+        if not os.path.exists(CSV_PATH):
+            raise FileNotFoundError(f"No se encontró el archivo histórico base en: {CSV_PATH}")
 
-    # 1. Cargar el histórico existente de forma robusta
-    historical_df = pd.read_csv(CSV_PATH, sep=';', decimal=',', encoding='utf-8')
-    historical_df.columns = ['Fecha', 'Tasa_TAB']
-    historical_df['Fecha'] = pd.to_datetime(historical_df['Fecha'], format='%d-%m-%Y', errors='coerce')
-    historical_df = historical_df.dropna(subset=['Fecha', 'Tasa_TAB'])
+        # 1. Cargar el histórico existente de forma robusta
+        historical_df = pd.read_csv(CSV_PATH, sep=';', decimal=',', encoding='utf-8')
+        historical_df.columns = ['Fecha', 'Tasa_TAB']
+        historical_df['Fecha'] = pd.to_datetime(historical_df['Fecha'], format='%d-%m-%Y', errors='coerce')
+        historical_df = historical_df.dropna(subset=['Fecha', 'Tasa_TAB'])
 
-    # 2. Asegurar tipos en los nuevos datos
-    new_df = new_df.copy()
-    new_df['Fecha'] = pd.to_datetime(new_df['Fecha'], errors='coerce')
-    new_df['Tasa_TAB'] = pd.to_numeric(new_df['Tasa_TAB'], errors='coerce')
-    new_df = new_df.dropna(subset=['Fecha', 'Tasa_TAB'])
+        # 2. Validar y asegurar tipos en los nuevos datos usando TabRowSchema
+        new_df, _ = validate_tab_dataframe(new_df)
+        if new_df.empty:
+            return 0
 
-    # 3. Concatenar: primero el histórico y luego la nueva data
-    # Al eliminar duplicados de Fecha manteniendo 'last', el valor de la nueva data
-    # prevalecerá sobre el histórico.
-    combined = pd.concat([historical_df, new_df], ignore_index=True)
-    
-    # Asegurar orden cronológico para el deduplicado y guardado
-    combined = combined.sort_values('Fecha')
-    
-    # Eliminar duplicados manteniendo el ÚLTIMO cargado (el nuevo)
-    initial_count = len(historical_df)
-    combined = combined.drop_duplicates(subset=['Fecha'], keep='last')
-    final_count = len(combined)
+        # 3. Concatenar: primero el histórico y luego la nueva data
+        # Al eliminar duplicados de Fecha manteniendo 'last', el valor de la nueva data
+        # prevalecerá sobre el histórico.
+        combined = pd.concat([historical_df, new_df], ignore_index=True)
 
-    # 4. Formatear Fecha de vuelta a DD-MM-YYYY y guardar
-    output_df = combined.copy()
-    output_df['Fecha'] = output_df['Fecha'].dt.strftime('%d-%m-%Y')
-    
-    # Escribir con codificación UTF-8, separador ; y comas para decimales
-    output_df.to_csv(CSV_PATH, sep=';', decimal=',', index=False, encoding='utf-8')
+        # Asegurar orden cronológico para el deduplicado y guardado
+        combined = combined.sort_values('Fecha')
 
-    net_added = final_count - initial_count
-    return net_added
+        # Eliminar duplicados manteniendo el ÚLTIMO cargado (el nuevo)
+        initial_count = len(historical_df)
+        combined = combined.drop_duplicates(subset=['Fecha'], keep='last')
+        final_count = len(combined)
+
+        # 4. Formatear Fecha de vuelta a DD-MM-YYYY y guardar atómicamente
+        output_df = combined.copy()
+        output_df['Fecha'] = output_df['Fecha'].dt.strftime('%d-%m-%Y')
+
+        csv_payload = output_df.to_csv(sep=';', decimal=',', index=False, encoding='utf-8')
+        atomic_write_text(CSV_PATH, csv_payload, encoding='utf-8')
+
+        net_added = final_count - initial_count
+        return net_added
 
 def parse_cbf_excel(excel_path: str) -> pd.DataFrame:
     """
@@ -137,145 +198,142 @@ def parse_cbf_excel(excel_path: str) -> pd.DataFrame:
     extracted = extracted.dropna(subset=['Fecha', 'Tasa_TAB'])
     return extracted
 
+def _validate_cbf_url(url: str) -> str:
+    """Valida que la URL utilice estrictamente HTTPS y pertenezca a cbf.cl o www.cbf.cl (anti-SSRF)."""
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme != "https" or host not in ALLOWED_CBF_HOSTS:
+        raise ValueError(
+            f"URL bloqueada por política anti-SSRF: esquema o host no permitido ({scheme}://{host})."
+        )
+    return url
+
+
+def _http_get_cbf_safely(
+    client: httpx.Client,
+    start_url: str,
+    headers: dict,
+    max_bytes: int | None = None,
+    max_redirects: int = 5,
+) -> httpx.Response:
+    """Ejecuta GET validando esquema HTTPS y host permitido en la URL inicial y en cada redirección."""
+    current_url = _validate_cbf_url(start_url)
+    for _ in range(max_redirects + 1):
+        response = client.get(current_url, headers=headers, follow_redirects=False)
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = response.headers.get("location") or response.headers.get("Location")
+            if not location:
+                raise RuntimeError("Redirección HTTP sin cabecera Location en portal CBF.")
+            next_url = urljoin(current_url, location)
+            current_url = _validate_cbf_url(next_url)
+            continue
+
+        if max_bytes is not None:
+            content_length = response.headers.get("content-length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                raise ValueError("El archivo descargado desde CBF excede el límite máximo de 25 MB.")
+            if len(response.content) > max_bytes:
+                raise ValueError("El archivo descargado desde CBF excede el límite máximo de 25 MB.")
+
+        return response
+
+    raise RuntimeError("Demasiadas redirecciones al consultar el portal oficial de la CBF.")
+
+
 def sync_cbf_historical_data_from_web() -> int:
     """
-    Se conecta al portal oficial de la CBF de manera dinámica,
-    encuentra el enlace del Excel de tasas históricas más reciente,
-    lo descarga usando curl.exe (evadiendo de forma nativa el WAF de Cloudflare mediante estrategias múltiples),
-    acopla los datos con el CSV histórico original y elimina duplicados.
-    Retorna el número neto de registros agregados o actualizados.
+    Se conecta al portal oficial de la CBF de manera multiplataforma vía httpx,
+    valida estrictamente esquema HTTPS y dominio permitido (anti-SSRF),
+    descarga el Excel histórico validando firma ZIP b'PK\\x03\\x04' y tamaño <= 25 MB,
+    y acopla los datos con el CSV histórico original eliminando duplicados.
     """
     url = "https://cbf.cl/chilean-benchmarks/datos-historicos/?lang=es"
-    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    
-    print("Iniciando scraping dinámico de la CBF usando curl.exe con multi-estrategia...")
-    try:
-        # 1. Obtener HTML con reintentos y estrategias variadas frente al WAF
-        html = None
-        last_error = None
-        
-        # Estrategias:
-        # 1. curl limpio (User-Agent nativo de curl, no activa sospecha de falsificación TLS)
-        # 2. curl con User-Agent Chrome (Mozilla/5.0...)
-        # 3. curl con User-Agent alternativo mínimo (Mozilla/5.0)
-        curl_strategies = [
-            ["curl.exe", "-s", "-L", url],
-            ["curl.exe", "-s", "-L", url, "-H", f"User-Agent: {user_agent}"],
-            ["curl.exe", "-s", "-L", url, "-H", "User-Agent: Mozilla/5.0"]
-        ]
-        
-        for idx, cmd in enumerate(curl_strategies, 1):
-            print(f"Intentando descargar HTML de CBF con Estrategia {idx}...")
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="ignore",
-                timeout=20
-            )
-            
-            if result.returncode == 0 and result.stdout:
-                # Comprobar que no sea un 403 Forbidden o un error de Cloudflare
-                if "403 - Forbidden" not in result.stdout and "403 Forbidden" not in result.stdout:
-                    html = result.stdout
-                    print(f"Estrategia {idx} para HTML exitosa.")
-                    break
-                else:
-                    last_error = f"Estrategia {idx} bloqueada con 403 Forbidden."
-            else:
-                last_error = f"Estrategia {idx} falló con código {result.returncode}. Stderr: {result.stderr}"
-                
-        if not html:
-            raise RuntimeError(f"No se pudo descargar el portal CBF tras intentar múltiples estrategias de evasión de WAF. Último error: {last_error}")
-            
-        # 2. Buscar enlace del Excel histórico
-        pattern = r'href="(https://cbf\.cl/wp-content/uploads/\d{4}/\d{2}/Tasas-TAB-TADO-Historicas-desde-17-05-2010-hasta-[^"]+\.xlsx)"'
-        match = re.search(pattern, html)
-        
-        if not match:
-            # Guardar temporalmente el HTML para depuración en caso de fallos futuros
+    chrome_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+    header_strategies = [
+        {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+        {"User-Agent": chrome_ua, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+        {"User-Agent": "Mozilla/5.0"},
+    ]
+
+    html = None
+    last_error = None
+
+    with httpx.Client(timeout=20.0, follow_redirects=False) as client:
+        for idx, headers in enumerate(header_strategies, 1):
             try:
-                debug_path = os.path.join(os.path.dirname(CSV_PATH), "temp_cbf.html")
-                with open(debug_path, "w", encoding="utf-8") as f:
-                    f.write(html)
-            except Exception:
-                pass
-            raise ValueError("No se pudo localizar el enlace de descarga del Excel de Tasas Históricas en el HTML de la CBF.")
-            
-        excel_url = match.group(1)
-        print(f"Enlace dinámico del Excel detectado: {excel_url}")
-        
-        # 3. Descargar Excel temporalmente con estrategias similares
-        temp_excel_path = os.path.join(os.path.dirname(CSV_PATH), "cbf_historical_temp.xlsx")
-        print(f"Descargando Excel de forma invisible a {temp_excel_path}...")
-        
-        dl_success = False
-        last_dl_error = None
-        
-        dl_strategies = [
-            ["curl.exe", "-s", "-L", excel_url, "-o", temp_excel_path],
-            ["curl.exe", "-s", "-L", excel_url, "-H", f"User-Agent: {user_agent}", "-o", temp_excel_path],
-            ["curl.exe", "-s", "-L", excel_url, "-H", "User-Agent: Mozilla/5.0", "-o", temp_excel_path]
-        ]
-        
-        for idx, cmd in enumerate(dl_strategies, 1):
-            if os.path.exists(temp_excel_path):
-                try:
-                    os.remove(temp_excel_path)
-                except Exception:
-                    pass
-                    
-            print(f"Intentando descargar Excel con Estrategia {idx}...")
-            dl_result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=40
-            )
-            
-            if dl_result.returncode == 0 and os.path.exists(temp_excel_path) and os.path.getsize(temp_excel_path) > 1000:
-                # Si el archivo es demasiado pequeño, puede ser una página HTML de error
-                if os.path.getsize(temp_excel_path) < 15000:
-                    try:
-                        with open(temp_excel_path, "r", encoding="utf-8", errors="ignore") as f:
-                            head = f.read(200)
-                            if "<!DOCTYPE" in head or "<html" in head or "403" in head:
-                                last_dl_error = f"Estrategia {idx} bloqueada por WAF durante descarga de Excel."
-                                continue
-                    except Exception:
-                        pass
-                
-                dl_success = True
-                print(f"Estrategia {idx} para descarga de Excel exitosa. Tamaño: {os.path.getsize(temp_excel_path)} bytes.")
-                break
-            else:
-                last_dl_error = f"Estrategia {idx} falló con código {dl_result.returncode}."
-                
-        if not dl_success:
-            raise RuntimeError(f"Error al descargar el archivo Excel binario desde la CBF tras intentar múltiples estrategias. Último error: {last_dl_error}")
-            
-        # 4. Procesar y deduplicar
-        try:
-            df = parse_cbf_excel(temp_excel_path)
-            net_added = append_and_deduplicate(df)
-            print(f"Sincronización web exitosa. Neto agregado: {net_added} filas.")
-            
-            # Limpiar archivo temp_cbf.html de depuración previo si existe y fue exitoso
-            debug_path = os.path.join(os.path.dirname(CSV_PATH), "temp_cbf.html")
-            if os.path.exists(debug_path):
-                try:
-                    os.remove(debug_path)
-                except Exception:
-                    pass
-                    
-            return net_added
-        finally:
-            # 5. Limpieza
-            if os.path.exists(temp_excel_path):
+                resp = _http_get_cbf_safely(client, url, headers=headers)
+                body = resp.text or ""
+                if resp.status_code == 200 and body and "403 - Forbidden" not in body and "403 Forbidden" not in body:
+                    html = body
+                    break
+                last_error = f"Estrategia {idx} retornó HTTP {resp.status_code}."
+            except ValueError:
+                raise
+            except Exception as exc:
+                last_error = f"Estrategia {idx} falló: {exc}"
+
+    if not html:
+        raise RuntimeError(
+            f"No se pudo descargar el portal CBF tras intentar múltiples estrategias. Último error: {last_error}"
+        )
+
+    # Buscar enlace del Excel histórico en el HTML
+    pattern = r'href="([^"]*Tasas-TAB-TADO-Historicas-[^"]+\.xlsx)"'
+    match = re.search(pattern, html)
+    if not match:
+        raise ValueError(
+            "No se pudo localizar el enlace de descarga del Excel de Tasas Históricas en el HTML de la CBF."
+        )
+
+    excel_url = urljoin(url, match.group(1))
+    _validate_cbf_url(excel_url)
+
+    excel_bytes = None
+    last_dl_error = None
+    with httpx.Client(timeout=40.0, follow_redirects=False) as client:
+        for idx, headers in enumerate(header_strategies, 1):
+            try:
+                dl_resp = _http_get_cbf_safely(
+                    client,
+                    excel_url,
+                    headers=headers,
+                    max_bytes=MAX_CBF_EXCEL_BYTES,
+                )
+                if dl_resp.status_code == 200 and dl_resp.content:
+                    excel_bytes = dl_resp.content
+                    break
+                last_dl_error = f"Estrategia {idx} retornó HTTP {dl_resp.status_code}."
+            except ValueError:
+                raise
+            except Exception as exc:
+                last_dl_error = f"Estrategia {idx} falló: {exc}"
+
+    if excel_bytes is None:
+        raise RuntimeError(
+            f"Error al descargar el archivo Excel binario desde la CBF. Último error: {last_dl_error}"
+        )
+
+    if not excel_bytes.startswith(b"PK\x03\x04"):
+        raise ValueError(
+            "El archivo descargado desde CBF no posee una firma ZIP/Excel (.xlsx) válida."
+        )
+
+    temp_excel_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp_excel:
+            temp_excel_path = tmp_excel.name
+            tmp_excel.write(excel_bytes)
+            tmp_excel.flush()
+
+        df = parse_cbf_excel(temp_excel_path)
+        net_added = append_and_deduplicate(df)
+        return net_added
+    finally:
+        if temp_excel_path and os.path.exists(temp_excel_path):
+            try:
                 os.remove(temp_excel_path)
-                print("Archivo Excel temporal eliminado correctamente del disco.")
-                
-    except Exception as e:
-        print(f"Error crítico durante la sincronización automática de la CBF: {e}")
-        raise e
+            except OSError:
+                pass
 

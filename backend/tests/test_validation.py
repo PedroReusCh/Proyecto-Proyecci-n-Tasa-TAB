@@ -127,9 +127,21 @@ def test_build_exogenous_features_with_garbage(monkeypatch):
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: MockResponse())
     import asyncio
     loop = asyncio.new_event_loop()
-    df = loop.run_until_complete(build_exogenous_features(2023, 2023))
-    loop.close()
-    assert len(df) == 1
+    try:
+        df = loop.run_until_complete(build_exogenous_features(2023, 2023))
+        df_nolag = loop.run_until_complete(
+            build_exogenous_features(2023, 2023, ipc_publication_lag_days=0)
+        )
+    finally:
+        loop.close()
+    # Verificar descarte de -101.0 (ni 2023-01-02 para TPM ni 2023-01-16 para IPC desplazado 14d)
+    assert pd.Timestamp("2023-01-02") not in df.index
+    assert pd.Timestamp("2023-01-16") not in df.index
+    assert (df.dropna() != -101.0).all().all()
+    assert df.loc[pd.Timestamp("2023-01-01"), "TPM"] == 11.25
+    assert pd.isna(df.loc[pd.Timestamp("2023-01-01"), "IPC"])
+    assert df.loc[pd.Timestamp("2023-01-15"), "IPC"] == 11.25
+    assert len(df_nolag) == 1
 
 def test_get_exogenous_data_empty(monkeypatch):
     class MockResponse:

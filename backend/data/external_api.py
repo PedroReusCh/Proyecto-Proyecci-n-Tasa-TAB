@@ -18,9 +18,14 @@ async def fetch_indicator_year(indicator: str, year: int) -> list:
         print(f"Error extrayendo {indicator} del anio {year}: {e}")
     return []
 
-async def build_exogenous_features(start_year: int = 2010, end_year: int = None) -> pd.DataFrame:
+async def build_exogenous_features(
+    start_year: int = 2010,
+    end_year: int = None,
+    ipc_publication_lag_days: int = 14,
+) -> pd.DataFrame:
     """
     Extrae concurrentemente y construye un DataFrame con variables macroeconómicas exógenas (TPM e IPC).
+    Aplica un rezago causal configurable de publicación al IPC antes de resamplear a frecuencia diaria.
     """
     if end_year is None:
         end_year = datetime.now().year
@@ -53,32 +58,35 @@ async def build_exogenous_features(start_year: int = 2010, end_year: int = None)
     
     if not df_tpm.empty:
         df_tpm['Fecha'] = pd.to_datetime(df_tpm['Fecha'])
-        df_tpm = df_tpm.drop_duplicates(subset=['Fecha']) # Evitar errores en resample
-        df_tpm.set_index('Fecha', inplace=True)
+        df_tpm = df_tpm.drop_duplicates(subset=['Fecha']).set_index('Fecha')
         # La TPM suele informarse pocos días al mes, la expandimos adelante
         df_tpm = df_tpm.resample('D').ffill()
         
     if not df_ipc.empty:
         df_ipc['Fecha'] = pd.to_datetime(df_ipc['Fecha'])
-        df_ipc = df_ipc.drop_duplicates(subset=['Fecha'])
-        df_ipc.set_index('Fecha', inplace=True)
+        # Rezago causal de publicación: el IPC mensual se publica semanas después del día 1 del mes de referencia
+        if ipc_publication_lag_days and ipc_publication_lag_days > 0:
+            df_ipc['Fecha'] = df_ipc['Fecha'] + pd.Timedelta(days=int(ipc_publication_lag_days))
+        df_ipc = df_ipc.drop_duplicates(subset=['Fecha']).set_index('Fecha')
         df_ipc = df_ipc.resample('D').ffill()
     
     # Hacer merge externo de ambas variables
     df_exogenous = df_tpm.join(df_ipc, how='outer') if not df_tpm.empty else df_ipc
     
     if not df_exogenous.empty:
-        # Rellenar últimos datos vacíos propagando hacia enfrente
+        # Rellenar últimos datos vacíos propagando únicamente hacia adelante (sin look-ahead)
         df_exogenous = df_exogenous.ffill()
     
     return df_exogenous
 
 # Wrapper síncrono para ser consumido por las funciones de modelado sin cambiar el hilo
-def get_exogenous_data(start_year: int = 2010) -> pd.DataFrame:
+def get_exogenous_data(start_year: int = 2010, ipc_publication_lag_days: int = 14) -> pd.DataFrame:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        df = loop.run_until_complete(build_exogenous_features(start_year))
+        df = loop.run_until_complete(
+            build_exogenous_features(start_year, ipc_publication_lag_days=ipc_publication_lag_days)
+        )
     finally:
         loop.close()
     return df

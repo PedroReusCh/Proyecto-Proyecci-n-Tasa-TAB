@@ -62,27 +62,31 @@ def test_get_tournament_history_corrupt(monkeypatch):
     if os.path.exists(test_log_path):
         os.remove(test_log_path)
 
-def test_run_automl_tournament(monkeypatch):
-    test_log_path = "test_automl_history.json"
+def test_run_automl_tournament(monkeypatch, tmp_path):
+    test_log_path = str(tmp_path / "test_automl_history.json")
     monkeypatch.setattr("backend.automl.orchestrator.LOG_FILE_PATH", test_log_path)
-    
-    with open(test_log_path, "w") as f: f.write("")
-    if os.path.exists(test_log_path):
-        os.remove(test_log_path)
 
     # Crear dataframe dummy
     dates = pd.date_range("2020-01-01", periods=100)
     df = pd.DataFrame({"Tasa_TAB": range(100)}, index=dates)
-    
+
     # Mocks para modelos con nombres de función alineados a la nomenclatura real
     def mock_model_success(name, mae, rmse):
         def mock_func(*args, **kwargs):
-            return {'model_name': name, 'mae': mae, 'rmse': rmse, 'forecast': [1,2,3], 'params': {'p': 1}}
+            test_arg = args[1] if len(args) > 1 else kwargs.get("df_test", kwargs.get("test_series"))
+            h = len(test_arg) if test_arg is not None else int(kwargs.get("horizon", 30))
+            return {
+                'model_name': name,
+                'mae': None if test_arg is None else mae,
+                'rmse': None if test_arg is None else rmse,
+                'forecast': [1.0] * h,
+                'params': {'p': 1},
+            }
         # Convertir "Theta Method" -> "theta", "LSTM PyTorch" -> "lstm_torch"
         clean_name = name.lower().replace(' ', '_').replace('-', '').replace('(', '').replace(')', '')
         mock_func.__name__ = f"train_{clean_name}"
         return mock_func
-        
+
     def mock_model_error(*args, **kwargs):
         return {'error': 'failed'}
     mock_model_error.__name__ = "train_lstm_keras"
@@ -98,17 +102,17 @@ def test_run_automl_tournament(monkeypatch):
     monkeypatch.setattr("backend.automl.orchestrator.train_nbeats", mock_model_success("advanced_dl", 0.3, 0.4))
     monkeypatch.setattr("backend.automl.orchestrator.train_lstm_keras", mock_model_error) # ERROR INTENCIONAL
     monkeypatch.setattr("backend.automl.orchestrator.train_lstm_torch", mock_model_success("lstm_torch", 0.8, 0.9))
-    
+
     result = run_automl_tournament(df)
-    
+
     assert result['winner'] == 'LIGHTGBM'
     assert result['winner_metrics']['mae'] == 0.1
     assert len(result['scoreboard']) == 10 # Keras falló, 11 - 1 = 10
-    
+    assert result['cv_folds'] >= 1
+    assert len(result['future_forecast']) == 30
+    assert len(result['future_dates']) == 30
+
     history = get_tournament_history()
     assert len(history) == 1
     assert history[0]["model_name"] == "LIGHTGBM"
     assert history[0]["params"]["p"] == 1
-    
-    if os.path.exists(test_log_path):
-        os.remove(test_log_path)

@@ -1,4 +1,4 @@
-FROM python:3.10-slim
+FROM python:3.13-slim
 
 # Instalar dependencias del sistema indispensables para modelos matemáticos
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -18,9 +18,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY "Tasa TAB UF 360 .csv" ./
 COPY backend/ ./backend/
 
+# Crear usuario no privilegiado y asignar permisos sobre /app
+RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
+USER appuser
+
 EXPOSE 8000
 
-# Asegurar importes relativos correctos del orquestador en PYTHONPATH
-ENV PYTHONPATH=/app/backend
+# Asegurar paquete único 'backend.*' en PYTHONPATH
+ENV PYTHONPATH=/app
 
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

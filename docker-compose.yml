@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   backend:
     build:
@@ -8,13 +6,18 @@ services:
     ports:
       - "8000:8000"
     volumes:
+      - "./Tasa TAB UF 360 .csv:/app/Tasa TAB UF 360 .csv"
+      - ./automl_results_cache.json:/app/automl_results_cache.json
       - ./automl_history.json:/app/automl_history.json
+      - ./processed_downloads.json:/app/processed_downloads.json
     restart: always
 
   frontend:
     build:
       context: .
       dockerfile: Dockerfile.frontend
+      args:
+        VITE_API_URL: /api
     ports:
       - "5173:80"
     depends_on:
