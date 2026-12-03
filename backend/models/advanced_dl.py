@@ -1,4 +1,6 @@
+import inspect
 import logging
+import tempfile
 from typing import Optional
 import warnings
 
@@ -19,18 +21,24 @@ from neuralforecast.models import NBEATS
 def train_nbeats(
     df_train: pd.DataFrame,
     df_test: Optional[pd.DataFrame] = None,
-    target_col: str = 'Tasa_TAB',
+    target_col: str = "Tasa_TAB",
     horizon: Optional[int] = None,
+    seed: int = 42,
 ) -> dict:
     """
-    Entrena la arquitectura N-BEATS usando índice ordinal entero (freq=1)
-    para mantener correspondencia 1-a-1 en días hábiles bancarios sin huecos de fin de semana.
+    Entrena la arquitectura N-BEATS usando índice ordinal entero (freq=1),
+    scaler_type='robust', max_steps=200, random_seed reproducible y early stopping
+    cuando el tamaño muestral permite reservar val_size >= h.
     """
     try:
         if df_train is None or len(df_train) == 0:
             raise ValueError("El DataFrame de entrenamiento está vacío.")
         if target_col not in df_train.columns:
             raise KeyError(f"Columna objetivo '{target_col}' no encontrada en df_train.")
+        if len(df_train) < 20:
+            raise ValueError(
+                f"Serie demasiado corta ({len(df_train)} filas) para entrenar N-BEATS."
+            )
 
         y_train = np.asarray(df_train[target_col], dtype=float)
         if not np.isfinite(y_train).all():
@@ -50,57 +58,83 @@ def train_nbeats(
             actuals = None
 
         # Índice ordinal hábil 1-a-1 requerido por NeuralForecast con freq=1
-        train_nf = pd.DataFrame({
-            'unique_id': 'TAB_Serie',
-            'ds': np.arange(len(df_train), dtype=int),
-            'y': y_train,
-        })
+        train_nf = pd.DataFrame(
+            {
+                "unique_id": "TAB_Serie",
+                "ds": np.arange(len(df_train), dtype=int),
+                "y": y_train,
+            }
+        )
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            # Limitar el input_size dinámicamente para no exceder la longitud del train histórico
             input_size = int(max(14, min(2 * h, len(df_train) // 3)))
+            max_steps = 200
+            can_validate = len(df_train) >= input_size + 2 * h + 1
+            val_size = h if can_validate else 0
 
-            models = [
-                NBEATS(
-                    h=h,
-                    input_size=input_size,
-                    max_steps=50,
-                    scaler_type='standard',
-                    enable_progress_bar=False,
-                    logger=False,
-                    enable_checkpointing=False,
-                )
-            ]
+            nbeats_kwargs = {
+                "h": h,
+                "input_size": input_size,
+                "max_steps": max_steps,
+                "scaler_type": "robust",
+                "random_seed": int(seed),
+                "enable_progress_bar": False,
+                "logger": False,
+                "enable_checkpointing": False,
+                "default_root_dir": tempfile.gettempdir(),
+            }
+            if can_validate:
+                nbeats_kwargs["early_stop_patience_steps"] = 5
+                nbeats_kwargs["val_check_steps"] = 20
 
+            models = [NBEATS(**nbeats_kwargs)]
             nf = NeuralForecast(models=models, freq=1)
 
-            # Entrenar modelo
-            nf.fit(df=train_nf)
+            fit_params = inspect.signature(nf.fit).parameters
+            accepts_val_size = "val_size" in fit_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in fit_params.values()
+            )
+            if val_size > 0 and accepts_val_size:
+                nf.fit(df=train_nf, val_size=val_size)
+            else:
+                nf.fit(df=train_nf)
 
-            # Predecir futuro ciego
             forecast_df = nf.predict()
 
-        # Extraer forecast puro
-        forecast = np.asarray(forecast_df['NBEATS'].values, dtype=float)
+        forecast = np.asarray(forecast_df["NBEATS"].values, dtype=float)
+        params_out = {
+            "h": h,
+            "input_size": input_size,
+            "max_steps": max_steps,
+            "scaler_type": "robust",
+            "random_seed": int(seed),
+            "val_size": val_size,
+        }
+        if can_validate:
+            params_out["early_stop_patience_steps"] = 5
 
         if actuals is None:
             return {
-                'model_name': 'N-BEATS (NeuralForecast)',
-                'rmse': None,
-                'mae': None,
-                'forecast': forecast.tolist(),
+                "model_name": "N-BEATS (NeuralForecast)",
+                "rmse": None,
+                "mae": None,
+                "forecast": forecast.tolist(),
+                "params": params_out,
+                "feature_importances": {},
             }
 
         rmse = float(np.sqrt(mean_squared_error(actuals, forecast)))
         mae = float(mean_absolute_error(actuals, forecast))
 
         return {
-            'model_name': 'N-BEATS (NeuralForecast)',
-            'rmse': rmse,
-            'mae': mae,
-            'forecast': forecast.tolist(),
+            "model_name": "N-BEATS (NeuralForecast)",
+            "rmse": rmse,
+            "mae": mae,
+            "forecast": forecast.tolist(),
+            "params": params_out,
+            "feature_importances": {},
         }
 
     except Exception as e:
-        return {'model_name': 'N-BEATS (NeuralForecast)', 'error': str(e)}
+        return {"model_name": "N-BEATS (NeuralForecast)", "error": str(e)}

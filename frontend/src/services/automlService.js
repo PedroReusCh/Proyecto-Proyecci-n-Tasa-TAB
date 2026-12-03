@@ -1,4 +1,5 @@
 import apiClient from './apiClient';
+import { normalizeStatusPayload } from '../utils/normalizers';
 
 const LONG_OPERATION_TIMEOUT_MS = 60000;
 
@@ -8,7 +9,7 @@ export const automlService = {
       params: horizon != null ? { horizon } : undefined,
       signal,
     });
-    return response.data;
+    return normalizeStatusPayload(response.data);
   },
 
   async startTournament(horizon = 30) {

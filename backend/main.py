@@ -1,15 +1,23 @@
-from fastapi import FastAPI, BackgroundTasks, UploadFile, File, HTTPException, Query
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, BackgroundTasks, UploadFile, File, HTTPException, Query, Depends, Header, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 import copy
+import hashlib
+import hmac
+import json
+import logging
+import math
 import tempfile
-import shutil
 import pandas as pd
 import threading
 import time
+import uuid
 
 import sys
 import os
@@ -37,26 +45,125 @@ from backend.data.ingestion_manager import (
     validate_tab_dataframe,
 )
 from backend.utils.file_io import atomic_write_json, backup_corrupt_file
+from backend.utils.schemas import (
+    HistoryEntry,
+    IngestResponse,
+    ManualRecord,
+    RootResponse,
+    StartResponse,
+    StatusResponse,
+    SyncWebResponse,
+)
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 UPLOAD_CHUNK_SIZE = 64 * 1024        # 64 KB
 ALLOWED_UPLOAD_EXTENSIONS = {".csv", ".xlsx", ".xls"}
+DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+PIPELINE_VERSION = "v2.0"
+
+logger = logging.getLogger(__name__)
+
+
+def get_cors_origins() -> list[str]:
+    """Lee TAB_CORS_ORIGINS (coma-separado) desde el entorno con fallback seguro a localhost."""
+    raw = os.environ.get("TAB_CORS_ORIGINS", "").strip()
+    if not raw:
+        return list(DEFAULT_CORS_ORIGINS)
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip() and origin.strip() != "*"]
+    return origins or list(DEFAULT_CORS_ORIGINS)
+
+
+def verify_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> None:
+    """Dependencia opcional de autenticación por X-API-Key (desactivada si TAB_API_KEY está vacía)."""
+    expected_key = (os.environ.get("TAB_API_KEY") or "").strip()
+    if not expected_key:
+        return
+    if x_api_key is None or not x_api_key.strip():
+        raise HTTPException(
+            status_code=401,
+            detail="Autenticación requerida: falta la cabecera X-API-Key.",
+        )
+    if not hmac.compare_digest(x_api_key.encode("utf-8"), expected_key.encode("utf-8")):
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso denegado: clave X-API-Key inválida.",
+        )
+
+
+def _safe_server_error_response(context: str, exc: Exception) -> JSONResponse:
+    """Registra el error completo internamente y retorna HTTP 500 con error_id sin filtrar detalles."""
+    error_id = uuid.uuid4().hex[:12]
+    logger.exception("Error interno [%s] en %s: %s", error_id, context, exc)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": f"Error interno del servidor al procesar la solicitud (error_id: {error_id}).",
+            "error_id": error_id,
+        },
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Gestiona el ciclo de vida de la aplicación y el apagado ordenado del watcher."""
+    stop_event = threading.Event()
+    watcher_thread = None
+    enabled = os.environ.get("ENABLE_BACKGROUND_WATCHER", "true").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    app.state.watcher_stop_event = stop_event
+    app.state.watcher_thread = None
+    if enabled:
+        watcher_thread = start_background_watcher(stop_event=stop_event)
+        app.state.watcher_thread = watcher_thread
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if watcher_thread is not None and watcher_thread.is_alive():
+            watcher_thread.join(timeout=5)
+
 
 app = FastAPI(
     title="Tasa TAB AutoML Engine",
     description="Motor de Machine Learning para estimación temporal de Tasa Activa Bancaria.",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_cors_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
 
-import json
+
+def _sanitize_json_value(obj: Any) -> Any:
+    """Convierte floats no finitos (NaN/Inf) a texto para evitar errores de serialización JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else str(obj)
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    safe_errors = _sanitize_json_value(jsonable_encoder(exc.errors()))
+    return JSONResponse(status_code=422, content={"detail": safe_errors})
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _safe_server_error_response(f"{request.method} {request.url.path}", exc)
+
 
 # Ruta del archivo de caché persistente en disco
 CACHE_FILE_PATH = os.path.join(project_root, "automl_results_cache.json")
@@ -73,9 +180,11 @@ class PipelineStateManager:
             "automl": None,
             "logs": [],
             "cache_signature": None,
+            "exogenous_degraded": False,
             "active_horizon": 30,
         }
         self._data_signature_base: Optional[str] = None
+        self._cache_invalidated: bool = False
         self.retrain_pending: bool = False
         self.pending_horizon: Optional[int] = None
 
@@ -102,11 +211,18 @@ class PipelineStateManager:
     def set_data_signature_base(self, signature: Optional[str]) -> None:
         with self._state_lock:
             self._data_signature_base = signature
+            if signature is not None:
+                self._cache_invalidated = False
+
+    def is_cache_invalidated(self) -> bool:
+        with self._state_lock:
+            return self._cache_invalidated
 
     def invalidate_cache(self) -> None:
         with self._state_lock:
             self._state["cache_signature"] = None
             self._data_signature_base = None
+            self._cache_invalidated = True
 
     def add_log(self, formatted_msg: str) -> None:
         with self._state_lock:
@@ -194,8 +310,11 @@ class PipelineStateManager:
             self._state["automl"] = None
             self._state["logs"] = list(logs) if logs is not None else []
             self._state["cache_signature"] = None
+            self._state["exogenous_degraded"] = False
             if active_horizon is not None:
                 self._state["active_horizon"] = int(active_horizon)
+            self._data_signature_base = None
+            self._cache_invalidated = False
             self.retrain_pending = False
             self.pending_horizon = None
 
@@ -230,20 +349,77 @@ def save_results_cache(cache: dict):
             print(f"Error guardando caché de AutoML en disco: {e}")
 
 
-def get_data_signature_base() -> str:
-    """Obtiene o calcula la firma base de los datos (TAB + exógenas) sin repetir llamadas a red innecesarias."""
+def _hash_dataframe_content(hasher: "hashlib._Hash", label: str, df: Optional[pd.DataFrame]) -> None:
+    """Agrega de forma determinista el contenido ordenado de un DataFrame a un hasher SHA-256."""
+    hasher.update(f"{label}:".encode("utf-8"))
+    if df is None or df.empty:
+        hasher.update(b"<empty>|")
+        return
+
+    df_sorted = df.sort_index()
+    cols = sorted(str(c) for c in df_sorted.columns)
+    hasher.update((",".join(cols) + "|").encode("utf-8"))
+
+    for idx, row in df_sorted.iterrows():
+        idx_str = idx.isoformat() if hasattr(idx, "isoformat") else str(idx)
+        parts = []
+        for col in cols:
+            val = row[col]
+            try:
+                fval = float(val)
+                val_str = f"{round(fval, 8):.8f}" if math.isfinite(fval) else "nan"
+            except (TypeError, ValueError):
+                val_str = str(val)
+            parts.append(val_str)
+        hasher.update(f"{idx_str}={','.join(parts)};".encode("utf-8"))
+
+
+def compute_tab_signature(df_tab: pd.DataFrame) -> str:
+    """Calcula el SHA-256 determinista del contenido efectivo de df_tab."""
+    hasher = hashlib.sha256()
+    hasher.update(f"pipeline:{PIPELINE_VERSION}|".encode("utf-8"))
+    _hash_dataframe_content(hasher, "tab", df_tab)
+    return hasher.hexdigest()
+
+
+def compute_data_signature_base(
+    df_tab: pd.DataFrame,
+    df_exo: Optional[pd.DataFrame] = None,
+) -> str:
+    """Calcula la firma SHA-256 determinista sobre (df_tab, df_exo, PIPELINE_VERSION)."""
+    hasher = hashlib.sha256()
+    hasher.update(f"pipeline:{PIPELINE_VERSION}|".encode("utf-8"))
+    _hash_dataframe_content(hasher, "tab", df_tab)
+    _hash_dataframe_content(hasher, "exo", df_exo)
+    return hasher.hexdigest()
+
+
+def get_data_signature_base() -> Optional[str]:
+    """
+    Obtiene la firma base desde memoria o metadatos en caché de disco sin realizar
+    llamadas HTTP externas salientes.
+    """
     cached_sig = state_manager.get_data_signature_base()
-    if cached_sig is None:
-        try:
-            df_tab = get_tab_data()
-            df_exo = get_exogenous_data(start_year=2023)
-            cached_sig = f"{df_tab.index.max()}_{len(df_tab)}_{df_exo.index.max()}_{len(df_exo)}"
-            state_manager.set_data_signature_base(cached_sig)
-        except Exception as e:
-            print(f"Error al calcular firma base de datos (usando firma temporal): {e}")
-            cached_sig = "error_fallback_sig"
-            state_manager.set_data_signature_base(cached_sig)
-    return cached_sig
+    if cached_sig is not None:
+        return cached_sig
+    if state_manager.is_cache_invalidated():
+        return None
+
+    cache = load_results_cache()
+    active_h = str(state_manager.get_active_horizon())
+    entry = cache.get(active_h)
+    if isinstance(entry, dict) and entry.get("data_signature_base"):
+        tab_sig = entry.get("tab_signature")
+        if tab_sig:
+            try:
+                if compute_tab_signature(get_tab_data()) != tab_sig:
+                    return None
+            except Exception:
+                return None
+        sig = str(entry["data_signature_base"])
+        state_manager.set_data_signature_base(sig)
+        return sig
+    return None
 
 
 def add_log(message: str):
@@ -277,8 +453,9 @@ def _run_single_pipeline(horizon: int) -> None:
         )
         df_exo = get_exogenous_data(start_year=start_year)
 
-        # Actualizar firma base e individual
-        sig_base = f"{df_tab.index.max()}_{len(df_tab)}_{df_exo.index.max()}_{len(df_exo)}"
+        # Actualizar firma base e individual determinista (SHA-256 del contenido)
+        sig_base = compute_data_signature_base(df_tab, df_exo)
+        tab_sig = compute_tab_signature(df_tab)
         state_manager.set_data_signature_base(sig_base)
         sig = f"{sig_base}_{horizon}"
 
@@ -312,6 +489,8 @@ def _run_single_pipeline(horizon: int) -> None:
         snap = state_manager.get_status_snapshot()
         cache[horizon_str] = {
             "cache_signature": sig,
+            "data_signature_base": sig_base,
+            "tab_signature": tab_sig,
             "eda": snap["eda"],
             "automl": snap["automl"],
             "logs": snap["logs"],
@@ -359,67 +538,77 @@ def trigger_retrain(
     return True
 
 
-def start_background_watcher():
-    """Lanza un hilo demonio que monitorea periódicamente la carpeta de Descargas e ingesta web de la CBF."""
+def _run_watcher_iteration(last_web_sync_time: float) -> float:
+    """Ejecuta un ciclo de vigilancia local y web respetando el active_horizon actual."""
+    # 1. Monitoreo Local de Descargas
+    try:
+        file_path, net_added = check_and_import_local_downloads()
+        if file_path:
+            if net_added > 0:
+                add_log(f"🔔 [Auto-Detector] Excel oficial de la CBF detectado en Descargas: '{os.path.basename(file_path)}'")
+                add_log(f"✅ [Auto-Detector] Se acoplaron e integraron con éxito {net_added} registros nuevos/actualizados.")
+                state_manager.invalidate_cache()
+                trigger_retrain(state_manager.get_active_horizon())
+            elif net_added == -1:
+                add_log(f"⚠️ [Auto-Detector] Archivo de la CBF '{os.path.basename(file_path)}' detectado en Descargas pero falló la importación.")
+    except Exception as e:
+        logger.warning("Error en hilo de Auto-Detector Local: %s", e)
+
+    # 2. Monitoreo Web de la CBF (cada 1 hora = 3600 segundos)
+    current_time = time.time()
+    if current_time - last_web_sync_time >= 3600:
+        logger.info("Iniciando sincronización web automática de la CBF...")
+        try:
+            web_added = sync_cbf_historical_data_from_web()
+            last_web_sync_time = current_time
+            if web_added > 0:
+                add_log("🔔 [Auto-Detector Web] Nueva data detectada y sincronizada directamente desde la CBF!")
+                add_log(f"✅ [Auto-Detector Web] Se acoplaron {web_added} registros nuevos directamente desde la web.")
+                state_manager.invalidate_cache()
+                trigger_retrain(state_manager.get_active_horizon())
+            else:
+                logger.info("Sincronización automática finalizada sin cambios detectados.")
+        except Exception as e:
+            logger.warning("Error en sincronización web automática en segundo plano: %s", e)
+            last_web_sync_time = current_time - 3300  # Vuelve a intentar en 300s (5m)
+
+    return last_web_sync_time
+
+
+def start_background_watcher(
+    stop_event: Optional[threading.Event] = None,
+    poll_interval: float = 10.0,
+    initial_delay: float = 5.0,
+) -> threading.Thread:
+    """Lanza un hilo demonio cancelable que monitorea Descargas e ingesta web de la CBF."""
+    event = stop_event if stop_event is not None else threading.Event()
+
     def watcher_thread():
-        # Esperar 5 segundos a que la API levante por completo
-        time.sleep(5)
-        print(" [Auto-Detector] Hilo de monitoreo de Descargas e Ingesta Web iniciado.")
+        if event.wait(initial_delay):
+            return
+        logger.info("Hilo de monitoreo de Descargas e Ingesta Web iniciado.")
+        last_web_sync_time = 0.0
 
-        last_web_sync_time = 0  # 0 para forzar la primera sincronización al inicio
+        while not event.is_set():
+            last_web_sync_time = _run_watcher_iteration(last_web_sync_time)
+            if event.wait(poll_interval):
+                break
 
-        while True:
-            # 1. Monitoreo Local de Descargas (cada 10 segundos)
-            try:
-                file_path, net_added = check_and_import_local_downloads()
-                if file_path:
-                    if net_added > 0:
-                        add_log(f"🔔 [Auto-Detector] Excel oficial de la CBF detectado en Descargas: '{os.path.basename(file_path)}'")
-                        add_log(f"✅ [Auto-Detector] Se acoplaron e integraron con éxito {net_added} registros nuevos/actualizados.")
-                        state_manager.invalidate_cache()
-                        trigger_retrain(state_manager.get_active_horizon())
-                    elif net_added == -1:
-                        add_log(f"⚠️ [Auto-Detector] Archivo de la CBF '{os.path.basename(file_path)}' detectado en Descargas pero falló la importación.")
-            except Exception as e:
-                print(f"Error en hilo de Auto-Detector Local: {e}")
-
-            # 2. Monitoreo Web de la CBF (cada 1 hora = 3600 segundos)
-            current_time = time.time()
-            if current_time - last_web_sync_time >= 3600:
-                print(" [Auto-Detector Web] Iniciando sincronización web automática de la CBF...")
-                try:
-                    web_added = sync_cbf_historical_data_from_web()
-                    last_web_sync_time = current_time
-                    if web_added > 0:
-                        add_log("🔔 [Auto-Detector Web] Nueva data detectada y sincronizada directamente desde la CBF!")
-                        add_log(f"✅ [Auto-Detector Web] Se acoplaron {web_added} registros nuevos directamente desde la web.")
-                        state_manager.invalidate_cache()
-                        trigger_retrain(state_manager.get_active_horizon())
-                    else:
-                        print(" [Auto-Detector Web] Sincronización automática finalizada sin cambios detectados.")
-                except Exception as e:
-                    print(f"Error en sincronización web automática en segundo plano: {e}")
-                    # Reintentar un poco antes si falla (ej. en 5 minutos en vez de 1 hora)
-                    last_web_sync_time = current_time - 3300  # Vuelve a intentar en 300s (5m)
-
-            time.sleep(10)
-
-    t = threading.Thread(target=watcher_thread, daemon=True)
+    t = threading.Thread(target=watcher_thread, daemon=True, name="cbf-watcher")
     t.start()
+    return t
 
-@app.on_event("startup")
-def startup_event():
-    start_background_watcher()
 
-class ManualRecord(BaseModel):
-    fecha: str # Formato "DD-MM-YYYY"
-    tasa_tab: float
-
-@app.get("/")
+@app.get("/", response_model=RootResponse)
 def read_root():
     return {"message": "AutoML Engine is running"}
 
-@app.post("/api/data/append-manual")
+
+@app.post(
+    "/api/data/append-manual",
+    response_model=IngestResponse,
+    dependencies=[Depends(verify_api_key)],
+)
 def append_manual(
     record: ManualRecord,
     background_tasks: BackgroundTasks,
@@ -448,10 +637,27 @@ def append_manual(
             "status": "success",
             "message": f"Registro ingresado con exito. Neto agregado/actualizado: {net_added} fila.",
             "auto_train_triggered": True,
+            "net_added": net_added,
+            "discarded_rows": 0,
             "horizon": horizon,
         }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except FileNotFoundError as exc:
+        logger.warning("Archivo histórico no encontrado en append_manual: %s", exc)
+        raise HTTPException(
+            status_code=404,
+            detail="No se encontró el archivo histórico base de datos.",
+        )
+    except ValueError as exc:
+        logger.warning("Datos inválidos en append_manual: %s", exc)
+        raise HTTPException(
+            status_code=422,
+            detail="Los datos ingresados no cumplen con el esquema requerido.",
+        )
+    except Exception as exc:
+        return _safe_server_error_response("append_manual", exc)
+
 
 def _parse_uploaded_csv(file_path: str) -> pd.DataFrame:
     """Lee un archivo CSV subido validando codificación controlada y exactamente 2 columnas."""
@@ -479,7 +685,11 @@ def _parse_uploaded_csv(file_path: str) -> pd.DataFrame:
     return df
 
 
-@app.post("/api/data/upload-file")
+@app.post(
+    "/api/data/upload-file",
+    response_model=IngestResponse,
+    dependencies=[Depends(verify_api_key)],
+)
 def upload_file(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
@@ -563,15 +773,26 @@ def upload_file(
             "status": "success",
             "message": f"Archivo '{safe_filename}' acoplado con exito. Neto agregado/actualizado: {net_added} filas.",
             "auto_train_triggered": True,
+            "net_added": net_added,
             "discarded_rows": discarded_rows,
             "horizon": horizon,
         }
     except HTTPException:
         raise
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as exc:
+        logger.warning("Archivo histórico no encontrado en upload_file: %s", exc)
+        raise HTTPException(
+            status_code=404,
+            detail="No se encontró el archivo histórico base de datos.",
+        )
+    except ValueError as exc:
+        logger.warning("Archivo inválido en upload_file: %s", exc)
+        raise HTTPException(
+            status_code=422,
+            detail="El archivo cargado contiene datos o estructura inválida.",
+        )
+    except Exception as exc:
+        return _safe_server_error_response("upload_file", exc)
     finally:
         if temp_path and os.path.exists(temp_path):
             try:
@@ -579,13 +800,18 @@ def upload_file(
             except Exception:
                 pass
 
-@app.post("/api/data/import-cbf-excel")
+
+@app.post(
+    "/api/data/import-cbf-excel",
+    response_model=IngestResponse,
+    dependencies=[Depends(verify_api_key)],
+)
 def import_cbf_excel_local(
     background_tasks: BackgroundTasks,
     horizon: int = Query(default=30, ge=7, le=365),
 ):
     """
-    Fuerza el escaneo instantáneo de la carpeta de Descargas del usuario y
+    Fuerza el escaneo instantáneo de la carpeta de Descargas configurada y
     acopla cualquier archivo nuevo encontrado.
     """
     try:
@@ -598,6 +824,8 @@ def import_cbf_excel_local(
                     "status": "success",
                     "message": f"Excel de la CBF '{os.path.basename(file_path)}' importado con éxito. Neto agregado/actualizado: {net_added} filas.",
                     "auto_train_triggered": True,
+                    "net_added": net_added,
+                    "discarded_rows": 0,
                     "horizon": horizon,
                 }
             elif net_added == 0:
@@ -605,6 +833,8 @@ def import_cbf_excel_local(
                     "status": "success",
                     "message": f"El archivo '{os.path.basename(file_path)}' ya había sido procesado previamente. No se requieren cambios.",
                     "auto_train_triggered": False,
+                    "net_added": 0,
+                    "discarded_rows": 0,
                     "horizon": horizon,
                 }
             else:
@@ -612,14 +842,31 @@ def import_cbf_excel_local(
         else:
             raise HTTPException(
                 status_code=404,
-                detail="No se encontraron archivos Excel oficiales de la CBF ('Tasas-TAB-TADO-Historicas-*.xlsx') en tu carpeta de Descargas (C:\\Users\\preusc\\Downloads)"
+                detail="No se encontraron archivos Excel oficiales de la CBF ('Tasas-TAB-TADO-Historicas-*.xlsx') en la carpeta de Descargas configurada."
             )
-    except HTTPException as he:
-        raise he
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except FileNotFoundError as exc:
+        logger.warning("Recurso no encontrado en import_cbf_excel_local: %s", exc)
+        raise HTTPException(
+            status_code=404,
+            detail="No se encontró el archivo o directorio solicitado.",
+        )
+    except ValueError as exc:
+        logger.warning("Error de validación en import_cbf_excel_local: %s", exc)
+        raise HTTPException(
+            status_code=422,
+            detail="El archivo Excel detectado contiene datos inválidos.",
+        )
+    except Exception as exc:
+        return _safe_server_error_response("import_cbf_excel_local", exc)
 
-@app.post("/api/data/sync-cbf-web")
+
+@app.post(
+    "/api/data/sync-cbf-web",
+    response_model=SyncWebResponse,
+    dependencies=[Depends(verify_api_key)],
+)
 def sync_cbf_web(
     background_tasks: BackgroundTasks,
     horizon: int = Query(default=30, ge=7, le=365),
@@ -642,6 +889,7 @@ def sync_cbf_web(
                 "status": "success",
                 "message": f"Sincronización directa exitosa. Se acoplaron {net_added} registros nuevos del portal CBF. Reentrenamiento iniciado.",
                 "net_added": net_added,
+                "discarded_rows": 0,
                 "auto_train_triggered": True,
                 "horizon": horizon,
             }
@@ -651,17 +899,30 @@ def sync_cbf_web(
                 "status": "success",
                 "message": "La base de datos de tasas históricas ya se encuentra 100% al día con el portal oficial de la CBF.",
                 "net_added": 0,
+                "discarded_rows": 0,
                 "auto_train_triggered": False,
                 "horizon": horizon,
             }
-    except Exception as e:
-        add_log(f"❌ Falló la sincronización directa: {str(e)}")
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        error_id = uuid.uuid4().hex[:12]
+        logger.warning("Validación fallida en sync_cbf_web [%s]: %s", error_id, exc)
+        add_log(f"❌ Falló la validación durante la sincronización directa (ref: {error_id}).")
         raise HTTPException(
-            status_code=500,
-            detail=f"Ocurrió un error al conectarse o descargar del portal de la CBF: {str(e)}"
+            status_code=502,
+            detail=f"La respuesta del portal CBF no superó la validación de seguridad o formato (error_id: {error_id}).",
         )
+    except Exception as exc:
+        add_log("❌ Falló la sincronización directa con el portal de la CBF.")
+        return _safe_server_error_response("sync_cbf_web", exc)
 
-@app.post("/api/automl/start")
+
+@app.post(
+    "/api/automl/start",
+    response_model=StartResponse,
+    dependencies=[Depends(verify_api_key)],
+)
 def start_automl(
     background_tasks: BackgroundTasks,
     horizon: int = Query(default=30, ge=7, le=365),
@@ -681,9 +942,10 @@ def start_automl(
         "horizon": horizon,
     }
 
-@app.get("/api/automl/status")
+
+@app.get("/api/automl/status", response_model=StatusResponse)
 def get_status(horizon: Optional[int] = Query(default=None, ge=7, le=365)):
-    """Consulta el estado, logs e historial para un horizonte específico usando el caché inteligente."""
+    """Consulta el estado, logs e historial para un horizonte específico usando el caché inteligente sin I/O externo."""
     snap = state_manager.get_status_snapshot()
     if snap["status"] == "running":
         return snap
@@ -691,21 +953,22 @@ def get_status(horizon: Optional[int] = Query(default=None, ge=7, le=365)):
     if horizon is not None:
         state_manager.set_active_horizon(horizon)
         sig_base = get_data_signature_base()
-        sig = f"{sig_base}_{horizon}"
+        sig = f"{sig_base}_{horizon}" if sig_base else None
 
         # Primero ver si el estado en memoria ya tiene el horizonte y firma correctos
-        if snap["cache_signature"] == sig and snap["automl"] is not None:
+        if sig and snap["cache_signature"] == sig and snap["automl"] is not None:
             snap["active_horizon"] = horizon
             return snap
 
         # Si no, ver en el caché persistente en disco
-        cache = load_results_cache()
-        horizon_str = str(horizon)
-        if horizon_str in cache:
-            cached_entry = cache[horizon_str]
-            if cached_entry.get("cache_signature") == sig:
-                state_manager.restore_from_cache(cached_entry, sig, horizon, extend_logs=False)
-                return state_manager.get_status_snapshot()
+        if sig:
+            cache = load_results_cache()
+            horizon_str = str(horizon)
+            if horizon_str in cache:
+                cached_entry = cache[horizon_str]
+                if cached_entry.get("cache_signature") == sig:
+                    state_manager.restore_from_cache(cached_entry, sig, horizon, extend_logs=False)
+                    return state_manager.get_status_snapshot()
 
         # Si no coincide o no hay caché, resetear a idle para este horizonte
         state_manager.reset_idle(
@@ -716,7 +979,8 @@ def get_status(horizon: Optional[int] = Query(default=None, ge=7, le=365)):
 
     return snap
 
-@app.get("/api/automl/history")
+
+@app.get("/api/automl/history", response_model=list[HistoryEntry])
 def get_history():
     """Consulta el historial de torneos pasados."""
     return get_tournament_history()

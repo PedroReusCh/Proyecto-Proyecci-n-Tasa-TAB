@@ -1,4 +1,3 @@
-import asyncio
 from pathlib import Path
 
 import holidays
@@ -96,11 +95,7 @@ def test_ml02_ipc_lag_14d_with_reverse_ordered_api_and_recent_jump(monkeypatch):
             }
 
     monkeypatch.setattr(requests, "get", lambda url, **kwargs: MockResp(url))
-    loop = asyncio.new_event_loop()
-    try:
-        df_exo = loop.run_until_complete(build_exogenous_features(2026, 2026, ipc_publication_lag_days=14))
-    finally:
-        loop.close()
+    df_exo = build_exogenous_features(2026, 2026, ipc_publication_lag_days=14)
 
     assert df_exo.loc[pd.Timestamp("2026-03-10"), "IPC"] == pytest.approx(0.2)
     assert df_exo.loc[pd.Timestamp("2026-03-14"), "IPC"] == pytest.approx(0.2)

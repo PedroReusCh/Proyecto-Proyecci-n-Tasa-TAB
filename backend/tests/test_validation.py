@@ -88,10 +88,7 @@ def test_fetch_indicator_year_success(monkeypatch):
         def json(self):
             return {'serie': [{'fecha': '2023-01-02T03:00:00.000Z', 'valor': 11.25}]}
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: MockResponse())
-    import asyncio
-    loop = asyncio.new_event_loop()
-    res = loop.run_until_complete(fetch_indicator_year('tpm', 2023))
-    loop.close()
+    res = fetch_indicator_year('tpm', 2023)
     assert len(res) == 1
 
 def test_fetch_indicator_year_non_200(monkeypatch):
@@ -99,20 +96,14 @@ def test_fetch_indicator_year_non_200(monkeypatch):
         def __init__(self):
             self.status_code = 404
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: MockResponse())
-    import asyncio
-    loop = asyncio.new_event_loop()
-    res = loop.run_until_complete(fetch_indicator_year('tpm', 2023))
-    loop.close()
+    res = fetch_indicator_year('tpm', 2023)
     assert res == []
 
 def test_fetch_indicator_year_error(monkeypatch):
     def mock_get(*args, **kwargs):
         raise Exception("Connection error")
     monkeypatch.setattr(requests, "get", mock_get)
-    import asyncio
-    loop = asyncio.new_event_loop()
-    res = loop.run_until_complete(fetch_indicator_year('tpm', 2023))
-    loop.close()
+    res = fetch_indicator_year('tpm', 2023)
     assert res == []
 
 def test_build_exogenous_features_with_garbage(monkeypatch):
@@ -125,15 +116,8 @@ def test_build_exogenous_features_with_garbage(monkeypatch):
                 {'fecha': '2023-01-02T03:00:00.000Z', 'valor': -101.0}
             ]}
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: MockResponse())
-    import asyncio
-    loop = asyncio.new_event_loop()
-    try:
-        df = loop.run_until_complete(build_exogenous_features(2023, 2023))
-        df_nolag = loop.run_until_complete(
-            build_exogenous_features(2023, 2023, ipc_publication_lag_days=0)
-        )
-    finally:
-        loop.close()
+    df = build_exogenous_features(2023, 2023)
+    df_nolag = build_exogenous_features(2023, 2023, ipc_publication_lag_days=0)
     # Verificar descarte de -101.0 (ni 2023-01-02 para TPM ni 2023-01-16 para IPC desplazado 14d)
     assert pd.Timestamp("2023-01-02") not in df.index
     assert pd.Timestamp("2023-01-16") not in df.index

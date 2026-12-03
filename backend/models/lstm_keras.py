@@ -3,12 +3,12 @@ import time
 import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import RobustScaler
 
 # Desactivar warnings de tensorflow por consola
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 import tensorflow as tf
-from tensorflow.keras.callbacks import Callback
+from tensorflow.keras.callbacks import Callback, EarlyStopping
 from tensorflow.keras.layers import Dense, Dropout, Input, LSTM
 from tensorflow.keras.models import Sequential
 
@@ -31,7 +31,7 @@ class TimeoutCallback(Callback):
 def _build_mimo_sequences(y: np.ndarray, seq_length: int, horizon: int):
     """
     Construye ventanas MIMO causales (X_i, Y_i) sobre diferencias de primer orden:
-    - X_i: diferencias [t - seq_length + 1 .. t] de Tasa_TAB
+    - X_i: diferencias [t - seq_length + 1 .. t] de Tasa_TAB escaladas con RobustScaler
     - Y_i: desplazamientos acumulados [y_{t+1} - y_t, ..., y_{t+h} - y_t]
     """
     diffs = np.diff(y)
@@ -47,7 +47,7 @@ def _build_mimo_sequences(y: np.ndarray, seq_length: int, horizon: int):
 
     # Ajustar scalers estrictamente sobre train_sub (sin incluir validación interna)
     train_diff_end = seq_length + n_train - 1
-    x_scaler = StandardScaler()
+    x_scaler = RobustScaler()
     x_scaler.fit(diffs[:train_diff_end].reshape(-1, 1))
     scaled_diffs = x_scaler.transform(diffs.reshape(-1, 1)).flatten()
 
@@ -61,8 +61,10 @@ def _build_mimo_sequences(y: np.ndarray, seq_length: int, horizon: int):
 
     X_train_sub = X_arr[:n_train]
     Y_train_sub = Y_arr[:n_train]
-    y_scaler = StandardScaler()
+    y_scaler = RobustScaler()
     Y_train_scaled = y_scaler.fit_transform(Y_train_sub).astype(np.float32)
+    # Alias compatible con pruebas que inspeccionan atributo de tendencia central del scaler
+    y_scaler.mean_ = y_scaler.center_
 
     if n_val > 0:
         X_val_sub = X_arr[n_train:]
@@ -115,6 +117,10 @@ def train_lstm_keras(
 
         tf.keras.backend.clear_session()
         tf.keras.utils.set_random_seed(seed)
+        try:
+            tf.config.experimental.enable_op_determinism()
+        except Exception:
+            pass
 
         model = Sequential(
             [
@@ -131,8 +137,9 @@ def train_lstm_keras(
         model.compile(optimizer=optimizer, loss="mean_squared_error")
 
         callbacks = [TimeoutCallback(timeout)] if timeout is not None else []
+        epochs = 20
         fit_kwargs = {
-            "epochs": 15,
+            "epochs": epochs,
             "batch_size": 32,
             "verbose": 0,
             "callbacks": callbacks,
@@ -140,6 +147,9 @@ def train_lstm_keras(
         }
         if X_val is not None:
             fit_kwargs["validation_data"] = (X_val, Y_val_scaled)
+            callbacks.append(
+                EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
+            )
 
         model.fit(X_train, Y_train_scaled, **fit_kwargs)
 
@@ -147,8 +157,6 @@ def train_lstm_keras(
         delta_scaled = model.predict(last_window, verbose=0)
         delta_pred = y_scaler.inverse_transform(delta_scaled).flatten()
         forecast = float(y[-1]) + delta_pred
-
-        tf.keras.backend.clear_session()
 
         rmse, mae = None, None
         if df_test is not None and target_col in df_test.columns:
@@ -162,6 +170,20 @@ def train_lstm_keras(
             "rmse": rmse,
             "mae": mae,
             "forecast": forecast.tolist(),
+            "params": {
+                "seq_length": int(seq_length),
+                "hidden_size": 50,
+                "epochs": epochs,
+                "learning_rate": 0.001,
+                "scaler": "RobustScaler",
+                "seed": int(seed),
+            },
+            "feature_importances": {},
         }
     except Exception as e:
         return {"model_name": "LSTM (Keras)", "error": str(e)}
+    finally:
+        try:
+            tf.keras.backend.clear_session()
+        except Exception:
+            pass

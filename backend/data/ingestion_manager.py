@@ -1,10 +1,14 @@
 import os
 import glob
+import hashlib
 import json
+import logging
 import math
+from pathlib import Path
 import tempfile
 import threading
 import re
+from typing import Optional
 from urllib.parse import urljoin, urlparse
 import httpx
 import pandas as pd
@@ -12,6 +16,8 @@ from datetime import datetime
 from backend.data.ingestion import CSV_PATH, _csv_lock
 from backend.utils.schemas import TabRowSchema
 from backend.utils.file_io import atomic_write_text, atomic_write_json, backup_corrupt_file
+
+logger = logging.getLogger(__name__)
 
 PROCESSED_REGISTRY_FILE = os.path.join(os.path.dirname(CSV_PATH), "processed_downloads.json")
 _registry_lock = threading.RLock()
@@ -41,7 +47,7 @@ def validate_tab_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
         work["Fecha"] = parsed_dmy
 
     # Normalizar tasa numérica (soportando coma decimal si viene como texto)
-    if work["Tasa_TAB"].dtype == object:
+    if not pd.api.types.is_numeric_dtype(work["Tasa_TAB"]):
         work["Tasa_TAB"] = work["Tasa_TAB"].astype(str).str.replace(",", ".", regex=False)
     work["Tasa_TAB"] = pd.to_numeric(work["Tasa_TAB"], errors="coerce")
 
@@ -67,34 +73,58 @@ def validate_tab_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
 
     return pd.DataFrame(validated_rows), discarded
 
-def check_and_import_local_downloads() -> tuple:
+
+def _resolve_downloads_dir(downloads_dir: Optional[str] = None) -> Optional[Path]:
     """
-    Escanea la carpeta de Descargas de Windows del usuario (C:\\Users\\preusc\\Downloads)
-    buscando nuevos archivos que coincidan con 'Tasas-TAB-TADO-Historicas-*.xlsx'.
-    Si detecta un archivo que no ha sido procesado (usando una huella digital mtime + size),
-    lo procesa, lo acopla con el historico eliminando duplicados, y lo marca como procesado.
-    Retorna una tupla (ruta_archivo, net_added) o (None, 0) si no hay cambios.
-    Si ocurre un error, retorna (ruta_archivo, -1).
+    Resuelve la carpeta de descargas de forma portable sin rutas personales hardcodeadas:
+    1) parámetro explícito downloads_dir,
+    2) variable de entorno CBF_DOWNLOADS_DIR,
+    3) Path.home() / 'Downloads' si existe.
     """
-    downloads_dir = r"C:\Users\preusc\Downloads"
-    if not os.path.exists(downloads_dir):
+    if downloads_dir is not None and str(downloads_dir).strip():
+        return Path(str(downloads_dir).strip())
+
+    env_dir = (os.environ.get("CBF_DOWNLOADS_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir)
+
+    default_dir = Path.home() / "Downloads"
+    if os.path.exists(str(default_dir)):
+        return default_dir
+    return None
+
+
+def _compute_file_sha256(file_path: str | Path) -> str:
+    """Calcula el hash SHA-256 binario completo de un archivo leyendo por bloques."""
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def check_and_import_local_downloads(downloads_dir: Optional[str] = None) -> tuple:
+    """
+    Escanea la carpeta de Descargas configurada (downloads_dir, CBF_DOWNLOADS_DIR o ~/Downloads)
+    buscando archivos que coincidan con 'Tasas-TAB-TADO-Historicas-*.xlsx'.
+    Usa el hash SHA-256 binario del archivo en processed_downloads.json para evitar reimportar
+    duplicados (incluso con distinto nombre/mtime) y procesa todos los archivos nuevos en orden
+    cronológico ascendente (por mtime).
+    Retorna (ultimo_archivo_procesado, total_net_added) o (None, 0) si no hay cambios.
+    Si ocurre un error al procesar un archivo nuevo, retorna (ruta_archivo, -1).
+    """
+    target_dir = _resolve_downloads_dir(downloads_dir)
+    if target_dir is None or not os.path.exists(str(target_dir)) or not os.path.isdir(str(target_dir)):
         return None, 0
 
-    pattern = os.path.join(downloads_dir, "Tasas-TAB-TADO-Historicas-*.xlsx")
+    pattern = os.path.join(str(target_dir), "Tasas-TAB-TADO-Historicas-*.xlsx")
     files = glob.glob(pattern)
     if not files:
         return None, 0
 
-    # Ordenar por fecha de modificacion para procesar el mas reciente
-    files.sort(key=os.path.getmtime, reverse=True)
-    newest_file = files[0]
+    # Orden cronológico ascendente para que los archivos más recientes prevalezcan al final
+    files.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
 
-    # Calcular huella digital del archivo
-    mtime = os.path.getmtime(newest_file)
-    size = os.path.getsize(newest_file)
-    file_key = f"{newest_file}_{mtime}_{size}"
-
-    # Cargar registro de archivos ya procesados de forma thread-safe
     with _registry_lock:
         registry = {}
         if os.path.exists(PROCESSED_REGISTRY_FILE):
@@ -107,31 +137,44 @@ def check_and_import_local_downloads() -> tuple:
             except Exception:
                 registry = {}
 
-        if registry.get(file_key):
-            # Archivo ya procesado previamente
+        last_processed_file = None
+        total_net_added = 0
+
+        for file_path in files:
+            try:
+                file_hash = _compute_file_sha256(file_path)
+            except Exception as e:
+                logger.error("Error calculando SHA-256 de '%s': %s", file_path, e)
+                return file_path, -1
+
+            if registry.get(file_hash):
+                continue
+
+            try:
+                df = parse_cbf_excel(file_path)
+                net_added = append_and_deduplicate(df)
+
+                registry[file_hash] = True
+                atomic_write_json(PROCESSED_REGISTRY_FILE, registry, indent=4)
+
+                last_processed_file = file_path
+                total_net_added += int(net_added)
+            except Exception as e:
+                logger.error("Error procesando archivo detectado en Descargas: %s", e)
+                return file_path, -1
+
+        if last_processed_file is None:
             return None, 0
-
-        # Procesar archivo
-        try:
-            df = parse_cbf_excel(newest_file)
-            net_added = append_and_deduplicate(df)
-
-            # Guardar en registro atómicamente para evitar bucles de lectura
-            registry[file_key] = True
-            atomic_write_json(PROCESSED_REGISTRY_FILE, registry, indent=4)
-
-            return newest_file, net_added
-        except Exception as e:
-            print(f"Error procesando archivo detectado en Descargas: {e}")
-            return newest_file, -1
+        return last_processed_file, total_net_added
 
 
-def append_and_deduplicate(new_df: pd.DataFrame) -> int:
+def append_and_deduplicate(new_df: pd.DataFrame, return_discarded: bool = False):
     """
     Combina nuevos datos con el archivo CSV histórico de forma thread-safe y atómica.
-    Elimina registros duplicados de fecha, conservando la versión más reciente del dato (nueva data),
-    ordena cronológicamente, y guarda de vuelta en el formato original de Excel del CSV.
-    Retorna el número de nuevos registros netos agregados o actualizados.
+    Valida todas las filas nuevas con TabRowSchema, elimina registros duplicados de fecha
+    conservando la versión más reciente del dato, ordena cronológicamente y guarda en el CSV.
+    Retorna el número de nuevos registros netos agregados o actualizados (o tupla (net_added, discarded)
+    si return_discarded=True).
     """
     with _csv_lock:
         if not os.path.exists(CSV_PATH):
@@ -141,12 +184,15 @@ def append_and_deduplicate(new_df: pd.DataFrame) -> int:
         historical_df = pd.read_csv(CSV_PATH, sep=';', decimal=',', encoding='utf-8')
         historical_df.columns = ['Fecha', 'Tasa_TAB']
         historical_df['Fecha'] = pd.to_datetime(historical_df['Fecha'], format='%d-%m-%Y', errors='coerce')
+        historical_df['Tasa_TAB'] = pd.to_numeric(historical_df['Tasa_TAB'], errors='coerce')
         historical_df = historical_df.dropna(subset=['Fecha', 'Tasa_TAB'])
 
         # 2. Validar y asegurar tipos en los nuevos datos usando TabRowSchema
-        new_df, _ = validate_tab_dataframe(new_df)
+        new_df, discarded = validate_tab_dataframe(new_df)
+        if discarded > 0:
+            logger.warning("Se descartaron %d filas inválidas antes de escribir al CSV histórico.", discarded)
         if new_df.empty:
-            return 0
+            return (0, discarded) if return_discarded else 0
 
         # 3. Concatenar: primero el histórico y luego la nueva data
         # Al eliminar duplicados de Fecha manteniendo 'last', el valor de la nueva data
@@ -169,7 +215,8 @@ def append_and_deduplicate(new_df: pd.DataFrame) -> int:
         atomic_write_text(CSV_PATH, csv_payload, encoding='utf-8')
 
         net_added = final_count - initial_count
-        return net_added
+        return (net_added, discarded) if return_discarded else net_added
+
 
 def parse_cbf_excel(excel_path: str) -> pd.DataFrame:
     """
@@ -182,21 +229,22 @@ def parse_cbf_excel(excel_path: str) -> pd.DataFrame:
 
     # Leer el Excel completo sin cabeceras
     df = pd.read_excel(excel_path, header=None)
-    
+
     # Los datos de la tasa e históricos inician desde la fila 6 (index 5)
     data_rows = df.iloc[5:]
-    
+
     # Extraer las columnas index 2 (Fecha) e index 9 (TAB UF 360 Días)
     extracted = data_rows[[2, 9]].copy()
     extracted.columns = ['Fecha', 'Tasa_TAB']
-    
+
     # Convertir formatos de manera segura
     extracted['Fecha'] = pd.to_datetime(extracted['Fecha'], errors='coerce')
     extracted['Tasa_TAB'] = pd.to_numeric(extracted['Tasa_TAB'], errors='coerce')
-    
+
     # Descartar filas nulas
     extracted = extracted.dropna(subset=['Fecha', 'Tasa_TAB'])
     return extracted
+
 
 def _validate_cbf_url(url: str) -> str:
     """Valida que la URL utilice estrictamente HTTPS y pertenezca a cbf.cl o www.cbf.cl (anti-SSRF)."""
@@ -336,4 +384,3 @@ def sync_cbf_historical_data_from_web() -> int:
                 os.remove(temp_excel_path)
             except OSError:
                 pass
-

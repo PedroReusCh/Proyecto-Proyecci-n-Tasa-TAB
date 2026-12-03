@@ -1,6 +1,5 @@
 import os
 import json
-import glob
 from datetime import datetime
 from io import BytesIO
 
@@ -94,31 +93,18 @@ def test_append_and_deduplicate_file_not_found(monkeypatch):
         append_and_deduplicate(pd.DataFrame())
 
 
-def test_check_and_import_local_downloads_no_dir(monkeypatch):
-    orig_exists = os.path.exists
+def test_check_and_import_local_downloads_no_dir(tmp_path, monkeypatch):
+    missing_dir = tmp_path / "no_existe"
+    monkeypatch.setenv("CBF_DOWNLOADS_DIR", str(missing_dir))
 
-    def mock_exists(path):
-        if "Downloads" in path:
-            return False
-        return orig_exists(path)
-
-    monkeypatch.setattr(os.path, "exists", mock_exists)
-
-    file_path, net_added = check_and_import_local_downloads()
+    file_path, net_added = check_and_import_local_downloads(downloads_dir=str(missing_dir))
     assert file_path is None
     assert net_added == 0
 
 
-def test_check_and_import_local_downloads_success(monkeypatch, setup_and_cleanup):
+def test_check_and_import_local_downloads_success(setup_and_cleanup):
     downloads_dir = setup_and_cleanup["downloads_dir"]
-    orig_exists = os.path.exists
-
-    def mock_exists(path):
-        if path == r"C:\Users\preusc\Downloads":
-            return True
-        return orig_exists(path)
-
-    monkeypatch.setattr(os.path, "exists", mock_exists)
+    registry_path = setup_and_cleanup["registry_path"]
 
     excel_dummy_path = os.path.join(downloads_dir, "Tasas-TAB-TADO-Historicas-2026.xlsx")
 
@@ -128,48 +114,35 @@ def test_check_and_import_local_downloads_success(monkeypatch, setup_and_cleanup
     df_dummy.iloc[5, 9] = 5.40
     df_dummy.to_excel(excel_dummy_path, header=False, index=False)
 
-    def mock_glob(pattern):
-        if "Downloads" in pattern:
-            return [excel_dummy_path]
-        return glob.glob(pattern)
-
-    monkeypatch.setattr(glob, "glob", mock_glob)
-    monkeypatch.setattr(os.path, "getmtime", lambda path: 123456.0)
-    monkeypatch.setattr(os.path, "getsize", lambda path: 1000)
-
-    # Primer escaneo: archivo nuevo
-    file_path, net_added = check_and_import_local_downloads()
+    # Primer escaneo: archivo nuevo (registrado por SHA-256 binario)
+    file_path, net_added = check_and_import_local_downloads(downloads_dir=downloads_dir)
     assert file_path == excel_dummy_path
     assert net_added == 1
 
+    with open(registry_path, "r", encoding="utf-8") as f:
+        registry = json.load(f)
+    assert len(registry) == 1
+    assert all(len(k) == 64 for k in registry.keys())
+
     # Segundo escaneo: archivo ya procesado (debe omitirlo)
-    file_path_2, net_added_2 = check_and_import_local_downloads()
+    file_path_2, net_added_2 = check_and_import_local_downloads(downloads_dir=downloads_dir)
     assert file_path_2 is None
     assert net_added_2 == 0
 
 
 def test_check_and_import_local_downloads_error(monkeypatch, setup_and_cleanup):
     downloads_dir = setup_and_cleanup["downloads_dir"]
-    orig_exists = os.path.exists
-
-    def mock_exists(path):
-        if path == r"C:\Users\preusc\Downloads":
-            return True
-        return orig_exists(path)
-
-    monkeypatch.setattr(os.path, "exists", mock_exists)
 
     excel_dummy_path = os.path.join(downloads_dir, "Tasas-TAB-TADO-Historicas-2026.xlsx")
-    monkeypatch.setattr(glob, "glob", lambda pattern: [excel_dummy_path] if "Downloads" in pattern else [])
-    monkeypatch.setattr(os.path, "getmtime", lambda path: 999999.0)
-    monkeypatch.setattr(os.path, "getsize", lambda path: 500)
+    with open(excel_dummy_path, "wb") as f:
+        f.write(b"corrupted-excel-bytes")
 
     def mock_parse_excel(path):
         raise ValueError("Excel corrupted")
 
     monkeypatch.setattr("backend.data.ingestion_manager.parse_cbf_excel", mock_parse_excel)
 
-    file_path, net_added = check_and_import_local_downloads()
+    file_path, net_added = check_and_import_local_downloads(downloads_dir=downloads_dir)
     assert file_path == excel_dummy_path
     assert net_added == -1
 
