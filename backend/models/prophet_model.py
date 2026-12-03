@@ -64,6 +64,10 @@ def train_prophet(
     try:
         if df_train is None or len(df_train) == 0:
             raise ValueError("El DataFrame de entrenamiento está vacío.")
+        if len(df_train) < 20:
+            raise ValueError(
+                f"Serie demasiado corta ({len(df_train)} filas; mínimo requerido: 20)."
+            )
         if target_col not in df_train.columns:
             raise KeyError(f"Columna objetivo '{target_col}' no encontrada en df_train.")
 

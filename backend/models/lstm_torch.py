@@ -1,3 +1,5 @@
+import copy
+import logging
 import time
 import numpy as np
 import pandas as pd
@@ -6,6 +8,10 @@ import torch.nn as nn
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.preprocessing import RobustScaler
 from torch.utils.data import DataLoader, TensorDataset
+
+from backend.utils.reproducibility import create_torch_generator
+
+logger = logging.getLogger(__name__)
 
 
 class PyTorchLSTM(nn.Module):
@@ -67,8 +73,14 @@ def _build_mimo_sequences(y: np.ndarray, seq_length: int, horizon: int):
     # Alias compatible con pruebas que inspeccionan atributo de tendencia central del scaler
     y_scaler.mean_ = y_scaler.center_
 
+    if n_val > 0:
+        X_val_sub = X_arr[n_train:]
+        Y_val_scaled = y_scaler.transform(Y_arr[n_train:]).astype(np.float32)
+    else:
+        X_val_sub, Y_val_scaled = None, None
+
     last_window = scaled_diffs[-seq_length:].reshape(1, seq_length, 1).astype(np.float32)
-    return X_train_sub, Y_train_scaled, last_window, y_scaler
+    return X_train_sub, Y_train_scaled, X_val_sub, Y_val_scaled, last_window, y_scaler
 
 
 def train_lstm_torch(
@@ -101,7 +113,7 @@ def train_lstm_torch(
         if not np.all(np.isfinite(y)):
             raise ValueError("La serie de entrenamiento contiene valores no finitos.")
 
-        X_train, Y_train_scaled, last_window, y_scaler = _build_mimo_sequences(
+        X_train, Y_train_scaled, X_val, Y_val_scaled, last_window, y_scaler = _build_mimo_sequences(
             y, seq_length=seq_length, horizon=h
         )
 
@@ -115,9 +127,11 @@ def train_lstm_torch(
         X_train_t = torch.tensor(X_train, dtype=torch.float32, device=device)
         Y_train_t = torch.tensor(Y_train_scaled, dtype=torch.float32, device=device)
         last_window_t = torch.tensor(last_window, dtype=torch.float32, device=device)
+        X_val_t = torch.tensor(X_val, dtype=torch.float32, device=device) if X_val is not None else None
+        Y_val_t = torch.tensor(Y_val_scaled, dtype=torch.float32, device=device) if Y_val_scaled is not None else None
 
-        generator = torch.Generator()
-        generator.manual_seed(seed)
+        # Generador aislado torch.Generator para reproducibilidad en DataLoader
+        generator: torch.Generator = create_torch_generator(seed)
         dataset = TensorDataset(X_train_t, Y_train_t)
         loader = DataLoader(dataset, batch_size=32, shuffle=True, generator=generator)
 
@@ -126,15 +140,19 @@ def train_lstm_torch(
         optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
 
         start_time = time.time()
-        model.train()
-        epochs = 20
+        epochs = 30
+        patience = 5
+        best_val_loss = float("inf")
+        best_state = None
+        patience_counter = 0
         timeout_reached = False
         for _epoch in range(epochs):
             if timeout_reached:
                 break
+            model.train()
             for batch_x, batch_y in loader:
                 if timeout is not None and (time.time() - start_time) > timeout:
-                    print(f"\n[Timeout] Entrenamiento PyTorch detenido después de {timeout}s")
+                    logger.warning("Entrenamiento PyTorch detenido por timeout después de %ss", timeout)
                     timeout_reached = True
                     break
 
@@ -142,8 +160,26 @@ def train_lstm_torch(
                 outputs = model(batch_x)
                 loss = criterion(outputs, batch_y)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
+
+            if timeout_reached or X_val_t is None or Y_val_t is None:
+                continue
+
+            model.eval()
+            with torch.no_grad():
+                val_loss = float(criterion(model(X_val_t), Y_val_t).item())
+            if val_loss < best_val_loss - 1e-7:
+                best_val_loss = val_loss
+                best_state = copy.deepcopy(model.state_dict())
+                patience_counter = 0
+            else:
+                patience_counter += 1
+                if patience_counter >= patience:
+                    break
+
+        if best_state is not None:
+            model.load_state_dict(best_state)
 
         # Inferencia MIMO en una sola pasada con la última ventana de df_train (cero lectura de df_test)
         model.eval()

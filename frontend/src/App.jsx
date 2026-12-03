@@ -2,6 +2,7 @@ import { useState, useMemo, useCallback } from 'react';
 import { automlService } from './services/automlService';
 import { useAutoMLPolling } from './hooks/useAutoMLPolling';
 import { normalizeStatusPayload, reconcileActiveModels } from './utils/normalizers';
+import { validateManualRecord, validateUploadFile } from './utils/validators';
 import HeaderControls from './components/HeaderControls';
 import ForecastChart from './components/ForecastChart';
 import IngestPanel from './components/IngestPanel';
@@ -64,15 +65,15 @@ function App() {
   );
 
   const handleManualIngest = async (inputFecha, inputTasa) => {
-    if (!inputFecha || !inputTasa) {
-      setIngestStatus({ type: 'error', message: 'Por favor complete la fecha y la tasa.' });
+    const validation = validateManualRecord(inputFecha, inputTasa);
+    if (!validation.valid) {
+      setIngestStatus({ type: 'error', message: validation.error });
       return false;
     }
-    const [yyyy, mm, dd] = inputFecha.split('-');
     return runAction(
       'manual',
       'Ingresando registro y disparando reentrenamiento...',
-      () => automlService.appendManual({ fecha: `${dd}-${mm}-${yyyy}`, tasa_tab: parseFloat(inputTasa) }, horizon),
+      () => automlService.appendManual(validation.payload, horizon),
       'Ocurrió un error al ingresar el registro.',
       (res) => setIngestStatus({ type: 'success', message: res.message })
     );
@@ -80,9 +81,9 @@ function App() {
 
   const handleFileProcess = (file) => {
     if (isBusy || !file) return;
-    const ext = file.name.split('.').pop().toLowerCase();
-    if (ext !== 'csv' && ext !== 'xlsx' && ext !== 'xls') {
-      setIngestStatus({ type: 'error', message: 'Formato inválido. Suba archivos CSV o Excel (.xlsx/.xls).' });
+    const validation = validateUploadFile(file);
+    if (!validation.valid) {
+      setIngestStatus({ type: 'error', message: validation.error });
       return;
     }
     runAction(

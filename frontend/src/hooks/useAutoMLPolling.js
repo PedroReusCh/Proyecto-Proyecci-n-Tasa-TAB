@@ -6,10 +6,34 @@ const DEFAULT_STATUS_DATA = {
   eda: null,
   automl: null,
   logs: [],
+  cache_signature: null,
+  exogenous_degraded: false,
+  active_horizon: null,
 };
 
 const RUNNING_POLL_INTERVAL_MS = 3000;
 const IDLE_POLL_INTERVAL_MS = 15000;
+
+function hasSameStatusSnapshot(prev, next) {
+  if (!prev || !next) return false;
+  const prevLogs = Array.isArray(prev.logs) ? prev.logs : [];
+  const nextLogs = Array.isArray(next.logs) ? next.logs : [];
+  const prevLastLog = prevLogs.length > 0 ? prevLogs.at(-1) : undefined;
+  const nextLastLog = nextLogs.length > 0 ? nextLogs.at(-1) : undefined;
+
+  return (
+    prev.status === next.status &&
+    (prev.cache_signature ?? null) === (next.cache_signature ?? null) &&
+    prevLogs.length === nextLogs.length &&
+    prevLastLog === nextLastLog &&
+    (prev.active_horizon ?? null) === (next.active_horizon ?? null) &&
+    Boolean(prev.exogenous_degraded) === Boolean(next.exogenous_degraded) &&
+    Boolean(prev.automl) === Boolean(next.automl) &&
+    Boolean(prev.eda) === Boolean(next.eda) &&
+    (prev.automl?.winner ?? null) === (next.automl?.winner ?? null) &&
+    (prev.eda?.p_value ?? null) === (next.eda?.p_value ?? null)
+  );
+}
 
 function isCanceledError(err, signal) {
   return Boolean(
@@ -60,7 +84,7 @@ export function useAutoMLPolling(horizon) {
         }
 
         const nextData = payload || DEFAULT_STATUS_DATA;
-        setData(nextData);
+        setData((prev) => (hasSameStatusSnapshot(prev, nextData) ? prev : nextData));
         setNetworkError(null);
 
         if (!document.hidden) {

@@ -1,4 +1,7 @@
 import logging
+import os
+from pathlib import Path
+import tempfile
 import warnings
 import numpy as np
 import optuna
@@ -14,6 +17,31 @@ from sklearn.preprocessing import StandardScaler
 # Apagar logs innecesarios de optuna para no ensuciar la consola
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 logger = logging.getLogger(__name__)
+
+
+def _get_catboost_train_dir() -> str:
+    """Retorna un directorio temporal/runtime aislado para artefactos de CatBoost."""
+    runtime_env = (os.environ.get("TAB_RUNTIME_DIR") or "").strip()
+    target = Path(runtime_env) / "catboost_info" if runtime_env else Path(tempfile.gettempdir()) / "tab_catboost_info"
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
+
+
+def _extract_convergence_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    """Extrae y deduplica advertencias de convergencia capturadas sin silenciarlas ciegamente."""
+    messages: list[str] = []
+    seen: set[str] = set()
+    for w in caught:
+        cat_name = getattr(w.category, "__name__", str(w.category))
+        msg_text = str(w.message).strip()
+        if "ConvergenceWarning" in cat_name or "converg" in msg_text.lower():
+            formatted = f"{cat_name}: {msg_text}"
+            if formatted not in seen:
+                seen.add(formatted)
+                messages.append(formatted)
+                if len(messages) >= 5:
+                    break
+    return messages
 
 
 def _get_horizon_steps(horizon: int, max_step: int) -> list[int]:
@@ -420,8 +448,8 @@ def _optimize_lightgbm(
 
         fold_maes = []
         best_iters = []
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
             for idx, (X_tr, y_tr, X_va, y_va) in enumerate(folds):
                 model = lgb.LGBMRegressor(**params)
                 model.fit(
@@ -476,11 +504,12 @@ def train_lightgbm(
         logger.debug("[Optuna LightGBM] Mejores parámetros: %s", best_params)
 
         fit_params = {k: v for k, v in best_params.items() if k != "best_iteration_"}
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
             final_model = lgb.LGBMRegressor(**fit_params, max_bin=63, random_state=seed, n_jobs=1, verbose=-1)
             final_model.fit(data["X_full"], data["y_full"])
             delta_pred = final_model.predict(data["X_pred"])
+        conv_warnings = _extract_convergence_warnings(caught_warnings)
 
         forecast = data["y_origin"] + delta_pred
         rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
@@ -495,6 +524,7 @@ def train_lightgbm(
             "forecast": forecast.tolist(),
             "params": best_params,
             "feature_importances": fi,
+            "warnings": conv_warnings,
         }
     except Exception as e:
         return {"model_name": "LightGBM (Optuna)", "error": str(e)}
@@ -535,6 +565,7 @@ def _optimize_catboost(
             "thread_count": 1,
             "verbose": 0,
             "allow_writing_files": False,
+            "train_dir": _get_catboost_train_dir(),
         }
 
         fold_maes = []
@@ -616,6 +647,7 @@ def train_catboost(
                 thread_count=1,
                 verbose=0,
                 allow_writing_files=False,
+                train_dir=_get_catboost_train_dir(),
             )
             final_model.fit(data["X_full"], y_full)
             delta_pred = final_model.predict(data["X_pred"])
@@ -660,16 +692,18 @@ def _optimize_elasticnet(
         }
 
         fold_maes = []
-        for idx, (X_tr, y_tr, X_va, y_va) in enumerate(folds):
-            model = make_pipeline(StandardScaler(), ElasticNet(**params))
-            model.fit(X_tr, y_tr)
-            preds = model.predict(X_va)
-            fold_maes.append(mean_absolute_error(y_va, preds))
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            for idx, (X_tr, y_tr, X_va, y_va) in enumerate(folds):
+                model = make_pipeline(StandardScaler(), ElasticNet(**params))
+                model.fit(X_tr, y_tr)
+                preds = model.predict(X_va)
+                fold_maes.append(mean_absolute_error(y_va, preds))
 
-            running_mean = float(np.mean(fold_maes))
-            trial.report(running_mean, step=idx)
-            if idx + 1 < len(folds) and trial.should_prune():
-                raise optuna.TrialPruned()
+                running_mean = float(np.mean(fold_maes))
+                trial.report(running_mean, step=idx)
+                if idx + 1 < len(folds) and trial.should_prune():
+                    raise optuna.TrialPruned()
 
         return float(np.mean(fold_maes))
 
@@ -706,18 +740,21 @@ def train_elasticnet(
         )
         logger.debug("[Optuna ElasticNet] Mejores parámetros: %s", best_params)
 
-        final_model = make_pipeline(
-            StandardScaler(),
-            ElasticNet(**best_params, random_state=seed, max_iter=20000, tol=1e-3),
-        )
-        final_model.fit(data["X_full"], data["y_full"])
-        delta_pred = final_model.predict(data["X_pred"])
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
+            final_model = make_pipeline(
+                StandardScaler(),
+                ElasticNet(**best_params, random_state=seed, max_iter=20000, tol=1e-3),
+            )
+            final_model.fit(data["X_full"], data["y_full"])
+            delta_pred = final_model.predict(data["X_pred"])
+        conv_warnings = _extract_convergence_warnings(caught_warnings)
 
         forecast = data["y_origin"] + delta_pred
         rmse, mae = _evaluate_metrics(df_test, target_col, forecast)
 
         col_names = data["feature_cols"] + ["horizon_step"]
-        coefs = final_model.named_steps["elasticnet"].coef_
+        coefs = final_model[-1].coef_
         fi = _normalize_feature_importances(col_names, coefs)
 
         return {
@@ -727,6 +764,7 @@ def train_elasticnet(
             "forecast": forecast.tolist(),
             "params": best_params,
             "feature_importances": fi,
+            "warnings": conv_warnings,
         }
     except Exception as e:
         return {"model_name": "ElasticNet (Optuna)", "error": str(e)}

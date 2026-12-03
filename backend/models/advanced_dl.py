@@ -1,5 +1,8 @@
+from datetime import timedelta
 import inspect
 import logging
+import os
+from pathlib import Path
 import tempfile
 from typing import Optional
 import warnings
@@ -18,11 +21,20 @@ from neuralforecast import NeuralForecast
 from neuralforecast.models import NBEATS
 
 
+def _get_lightning_root_dir() -> str:
+    """Retorna un directorio temporal/runtime aislado para Lightning/NeuralForecast."""
+    runtime_env = (os.environ.get("TAB_RUNTIME_DIR") or "").strip()
+    target = Path(runtime_env) / "lightning_logs" if runtime_env else Path(tempfile.gettempdir()) / "tab_lightning_logs"
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
+
+
 def train_nbeats(
     df_train: pd.DataFrame,
     df_test: Optional[pd.DataFrame] = None,
     target_col: str = "Tasa_TAB",
     horizon: Optional[int] = None,
+    timeout: Optional[float] = None,
     seed: int = 42,
 ) -> dict:
     """
@@ -66,8 +78,8 @@ def train_nbeats(
             }
         )
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
             input_size = int(max(14, min(2 * h, len(df_train) // 3)))
             max_steps = 200
             can_validate = len(df_train) >= input_size + 2 * h + 1
@@ -82,8 +94,23 @@ def train_nbeats(
                 "enable_progress_bar": False,
                 "logger": False,
                 "enable_checkpointing": False,
-                "default_root_dir": tempfile.gettempdir(),
+                "default_root_dir": _get_lightning_root_dir(),
             }
+            try:
+                import torch
+
+                torch.manual_seed(int(seed))
+            except Exception:
+                pass
+            if timeout is not None and float(timeout) > 0:
+                try:
+                    import pytorch_lightning as pl
+
+                    nbeats_kwargs["callbacks"] = [
+                        pl.callbacks.Timer(duration=timedelta(seconds=float(timeout)))
+                    ]
+                except Exception:
+                    pass
             if can_validate:
                 nbeats_kwargs["early_stop_patience_steps"] = 5
                 nbeats_kwargs["val_check_steps"] = 20
@@ -101,6 +128,13 @@ def train_nbeats(
                 nf.fit(df=train_nf)
 
             forecast_df = nf.predict()
+
+        conv_warnings = [
+            f"{getattr(w.category, '__name__', str(w.category))}: {w.message}"
+            for w in caught_warnings
+            if "ConvergenceWarning" in getattr(w.category, "__name__", "")
+            or "converg" in str(w.message).lower()
+        ][:5]
 
         forecast = np.asarray(forecast_df["NBEATS"].values, dtype=float)
         params_out = {
@@ -122,6 +156,7 @@ def train_nbeats(
                 "forecast": forecast.tolist(),
                 "params": params_out,
                 "feature_importances": {},
+                "warnings": conv_warnings,
             }
 
         rmse = float(np.sqrt(mean_squared_error(actuals, forecast)))
@@ -134,6 +169,7 @@ def train_nbeats(
             "forecast": forecast.tolist(),
             "params": params_out,
             "feature_importances": {},
+            "warnings": conv_warnings,
         }
 
     except Exception as e:

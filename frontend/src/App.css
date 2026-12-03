@@ -4,7 +4,7 @@
   --primary: #3b82f6;
   --success: #10b981;
   --text-light: #f1f5f9;
-  --text-muted: #64748b;
+  --text-muted: #94a3b8;
   --border-color: #1e293b;
   --terminal-bg: #090d16;
 }
@@ -100,10 +100,21 @@ header h1 {
 
 .btn-primary:disabled {
   background: #334155;
-  color: #64748b;
+  color: var(--text-muted);
   cursor: not-allowed;
   transform: none;
   box-shadow: none;
+}
+
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible,
+.drop-zone:focus-visible,
+[role="button"]:focus-visible,
+.model-checkbox:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
 }
 
 .grid-layout {
@@ -293,7 +304,7 @@ header h1 {
 }
 
 .terminal-empty {
-  color: #64748b;
+  color: var(--text-muted);
   font-style: italic;
   font-size: 0.85rem;
 }
@@ -374,7 +385,7 @@ header h1 {
 
 .form-group label {
   font-size: 0.8rem;
-  color: #64748b;
+  color: var(--text-muted);
   font-weight: 500;
 }
 
@@ -460,7 +471,7 @@ header h1 {
 
 .drop-hint {
   font-size: 0.7rem;
-  color: #64748b;
+  color: var(--text-muted);
 }
 
 .hidden-file-input {
@@ -546,7 +557,7 @@ header h1 {
 .section-description {
   margin: 0 0 0.75rem 0;
   font-size: 0.75rem;
-  color: #64748b;
+  color: var(--text-muted);
   line-height: 1.4;
 }
 

@@ -107,7 +107,7 @@ def test_run_automl_tournament(monkeypatch, tmp_path):
 
     assert result['winner'] == 'LIGHTGBM'
     assert result['winner_metrics']['mae'] == 0.1
-    assert len(result['scoreboard']) == 10 # Keras falló, 11 - 1 = 10
+    assert len(result['scoreboard']) == 11 # Keras falló, 12 - 1 = 11
     assert result['cv_folds'] >= 1
     assert len(result['future_forecast']) == 30
     assert len(result['future_dates']) == 30

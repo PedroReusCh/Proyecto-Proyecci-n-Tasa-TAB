@@ -36,12 +36,3 @@ def build_features(df_tab: pd.DataFrame, df_exo: pd.DataFrame = None, lag_list: 
     df = df.dropna()
 
     return df
-
-
-if __name__ == "__main__":
-    from ingestion import get_tab_data
-    df = get_tab_data()
-    df_engineered = build_features(df)
-    print("Shape original:", df.shape)
-    print("Shape post-arquitectura ML:", df_engineered.shape)
-    print(df_engineered.head())

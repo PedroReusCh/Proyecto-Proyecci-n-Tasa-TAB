@@ -474,11 +474,10 @@ def test_be04_validacion_estatica_docker_y_requirements():
 
     compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
     assert "version:" not in compose
+    assert "TAB_DATA_DIR=/app/data" in compose
     for mount in (
-        "./Tasa TAB UF 360 .csv:/app/Tasa TAB UF 360 .csv",
-        "./automl_results_cache.json:/app/automl_results_cache.json",
-        "./automl_history.json:/app/automl_history.json",
-        "./processed_downloads.json:/app/processed_downloads.json",
+        "./data_runtime:/app/data",
+        "./Tasa TAB UF 360 .csv:/app/data/Tasa TAB UF 360 .csv",
     ):
         assert mount in compose
 
