@@ -26,13 +26,76 @@ BG_RED = "\033[41m"
 
 def print_header():
     os.system("cls" if os.name == "nt" else "clear")
-    print(f"{BOLD}{CYAN}=" * 80)
+    print(f"{BOLD}{CYAN}" + "=" * 80)
     print(f"{BOLD}{CYAN}      📊 TASA TAB AUTOML ENGINE - SISTEMA DE CONTROL DE CALIDAD DE PRUEBAS      ")
-    print(f"{BOLD}{CYAN}=" * 80 + f"{RESET}\n")
+    print(f"{BOLD}{CYAN}" + "=" * 80 + f"{RESET}\n")
     print(f"{BOLD}Ejecutando suite analítica de pruebas con validación en tiempo real...{RESET}\n")
+
+
+def _normalize_pytest_args(extra_args: list[str], repo_root: str, caller_cwd: str, tests_dir: str) -> list[str]:
+    """
+    Normaliza argumentos CLI para pytest ejecutado desde un cwd temporal:
+    - Respeta opciones con valor (-k <expr>, -m <expr>, -o <opt>, --cov <pkg>, etc.) sin confundirlas con rutas.
+    - Resuelve rutas relativas existentes (incluyendo sufijos ::nodeid) a rutas absolutas.
+    """
+    opts_with_value = {
+        "-k",
+        "-m",
+        "-o",
+        "-c",
+        "-n",
+        "-p",
+        "-r",
+        "-W",
+        "--cov",
+        "--cov-report",
+        "--cov-config",
+        "--rootdir",
+        "--basetemp",
+        "--maxfail",
+        "--durations",
+        "--capture",
+        "--tb",
+        "--log-cli-level",
+    }
+    normalized: list[str] = []
+    has_explicit_target = False
+    skip_next = False
+
+    for arg in extra_args:
+        if skip_next:
+            normalized.append(arg)
+            skip_next = False
+            continue
+        if arg.startswith("-"):
+            normalized.append(arg)
+            if arg in opts_with_value:
+                skip_next = True
+            continue
+
+        # Argumento posicional (ruta o ruta::test_name)
+        path_part, sep, node_part = arg.partition("::")
+        resolved_path = None
+        for base in (caller_cwd, repo_root):
+            candidate = os.path.abspath(os.path.join(base, path_part))
+            if os.path.exists(candidate):
+                resolved_path = candidate
+                break
+
+        if resolved_path is not None:
+            has_explicit_target = True
+            normalized.append(f"{resolved_path}{sep}{node_part}" if sep else resolved_path)
+        else:
+            if path_part.endswith(".py") or os.path.sep in path_part or "/" in path_part:
+                has_explicit_target = True
+            normalized.append(arg)
+
+    return normalized if has_explicit_target else [tests_dir] + normalized
+
 
 def run_pytest_and_parse():
     # Resolver raíz del repositorio y ejecutable Python del entorno virtual local
+    caller_cwd = os.getcwd()
     repo_root = os.path.dirname(os.path.abspath(__file__))
     python_exe = "python.exe" if os.name == "nt" else "python"
     python_path = (
@@ -50,8 +113,7 @@ def run_pytest_and_parse():
     tests_dir = os.path.join(repo_root, "backend", "tests")
 
     extra_args = sys.argv[1:]
-    has_explicit_target = any(not arg.startswith("-") and (arg.endswith(".py") or "tests" in arg) for arg in extra_args)
-    target_args = extra_args if has_explicit_target else [tests_dir] + extra_args
+    target_args = _normalize_pytest_args(extra_args, repo_root=repo_root, caller_cwd=caller_cwd, tests_dir=tests_dir)
     base_args = ["-m", "pytest", "-v", "--rootdir", repo_root, "-o", f"cache_dir={cache_dir}"] + target_args
     if not os.path.exists(python_path):
         python_cmd = [sys.executable] + base_args
@@ -132,9 +194,9 @@ def run_pytest_and_parse():
         shutil.rmtree(work_dir, ignore_errors=True)
 
 def print_summary_table(results):
-    print(f"\n{BOLD}{CYAN}=" * 80)
+    print(f"\n{BOLD}{CYAN}" + "=" * 80)
     print(f"{BOLD}{CYAN}              📋 REPORTE DE CUMPLIMIENTO REAL DE PRUEBAS UNITARIAS              ")
-    print(f"{BOLD}{CYAN}=" * 80 + f"{RESET}\n")
+    print(f"{BOLD}{CYAN}" + "=" * 80 + f"{RESET}\n")
     
     # Cabecera de la tabla
     print(f"  {BOLD}{'Archivo de Prueba':<35} | {'Total':<6} | {'Aprobados':<9} | {'Fallados':<8} | {'Cumplimiento':<12}{RESET}")
@@ -181,6 +243,36 @@ def print_summary_table(results):
         print(f"  {BG_RED}{BOLD}{' ' * 76}{RESET}\n")
         print(f"  {RED}{BOLD}Por favor, revisa el log detallado de arriba para corregir las regresiones.{RESET}\n")
 
+def print_compliance_audit_table():
+    """Ejecuta y muestra la validación automática de cumplimiento y auditoría de mejores prácticas."""
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    try:
+        from backend.services.compliance_service import run_compliance_audit
+
+        audit = run_compliance_audit()
+    except Exception as exc:
+        print(f"  {RED}{BOLD}Error ejecutando auditoría de cumplimiento: {exc}{RESET}\n")
+        return False
+
+    print(f"{BOLD}{CYAN}" + "=" * 80)
+    print(f"{BOLD}{CYAN}       🛡️  VALIDACIÓN DE CUMPLIMIENTO Y AUDITORÍA DE MEJORES PRÁCTICAS       ")
+    print(f"{BOLD}{CYAN}" + "=" * 80 + f"{RESET}\n")
+    print(f"  {BOLD}{'Código':<10} | {'Dominio':<36} | {'Estado':<10}{RESET}")
+    print(f"  " + "-" * 76)
+    for item in audit["checks"]:
+        st_color = GREEN if item["passed"] else RED
+        print(f"  {item['id']:<10} | {item['category']:<36} | {st_color}{item['status']:<10}{RESET}")
+    print(f"  " + "-" * 76)
+    pct_color = GREEN if audit["overall_passed"] else RED
+    print(
+        f"  {BOLD}{'ÍNDICE DE AUDITORÍA INTEGRAL':<49} | {pct_color}{audit['passed_checks']}/{audit['total_checks']} ({audit['compliance_pct']:.1f}%){RESET}\n"
+    )
+    return bool(audit["overall_passed"])
+
+
 if __name__ == "__main__":
     print_header()
     results, returncode = run_pytest_and_parse()
@@ -188,4 +280,7 @@ if __name__ == "__main__":
         print_summary_table(results)
     else:
         print(f"{RED}{BOLD}No se pudieron recolectar resultados de pruebas.{RESET}")
+    audit_ok = print_compliance_audit_table()
+    if not audit_ok and returncode == 0:
+        returncode = 1
     sys.exit(returncode)
