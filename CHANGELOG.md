@@ -6,6 +6,28 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/
 
 ---
 
+## [3.1.1] - 2026-12-03
+
+Remediación del despliegue en **Streamlit Community Cloud** (`https://proyeccion-tab-uf.streamlit.app/`) e incorporación del motor automatizado de **Validación de Cumplimiento y Auditoría de Mejores Prácticas**.
+
+### Agregado
+- **Punto de Entrada y Configuración Streamlit Community Cloud:**
+  - Aplicación interactiva `app.py` acoplada directamente al motor `backend.*` (Enfoque A Cero-Fuga, *Walk-Forward CV*, calendario hábil chileno, intervalos **Split Conformal** al 95%, EDA, XAI e ingesta multimodal segura).
+  - Configuración `.streamlit/config.toml` (`headless = true`, `maxUploadSize = 10`, `gatherUsageStats = false`, manteniendo activa la protección XSRF) y `packages.txt` (`libgomp1` para OpenMP en Debian Linux).
+  - Servicio `backend/services/cloud_runner.py` con exclusión mutua multi-sesión (`_streamlit_pipeline_lock`), aislamiento escribible atómico (`TAB_DATA_DIR`, `KERAS_HOME`, `MPLCONFIGDIR`), cotas de horizonte (`7..365`), perfiles optimizados en memoria (`< 1 GB RAM`) y validación estricta de ingesta mediante `ManualRecord` y `TabRowSchema`.
+- **Motor Automatizado de Cumplimiento y Auditoría (`backend/services/compliance_service.py`):**
+  - Verificación programática exhaustiva de **25 controles** sobre las 4 Olas de Fase 2 (`BE-01..14`, `FE-01..12`, `ML-01..12`) y Cloud: documentación raíz, seguridad OWASP/12-Factor, esquemas anti-NaN/Inf y `response_model`, concurrencia atómica, higiene AST (`0 print()`, `0 sys.path`), causalidad Enfoque A, invarianza multi-paso cero-oráculo, Split Conformal, HPO/DL, frontend modular (`AbortController`, `MODEL_COLORS` 1:1:1) y carga perezosa Cloud.
+  - Integración automática del dictamen al cierre de `run_tests.py` (con resolución de rutas relativas y formato limpio) y en la pestaña **Cumplimiento y Auditoría** de `app.py`, respaldada por 10 pruebas automatizadas e integrales con `streamlit.testing.v1.AppTest` (`backend/tests/test_streamlit_cloud_and_compliance.py`).
+
+### Corregido
+- **Resolución de Dependencias Multi-Python, Carga Perezosa Real y Resiliencia en Streamlit Cloud (`requirements.txt`, `reproducibility.py`, `orchestrator.py`, `app.py`):**
+  - Declaración explícita de `streamlit==1.68.0`, `plotly==7.2.0` e índice CPU oficial de PyTorch (`--extra-index-url https://download.pytorch.org/whl/cpu`) con `torch==2.15.0+cpu` y `tensorflow-cpu==2.22.0` en Linux, evitando la descarga de >4.5 GB de librerías NVIDIA CUDA en contenedores CPU.
+  - Marcadores PEP 508 para `numpy` y `xgboost` compatibles simultáneamente con Python `3.11` (`python:1-3.11-bookworm` en Streamlit Cloud) y Python `3.12`/`3.13` (`Dockerfile.backend` y entorno local).
+  - Control selectivo de semillas (`seed_tensorflow`, `seed_torch`) en `set_global_seed` y `_determine_dl_seed_flags` en `orchestrator.py` / `cloud_runner.py`, eliminando la importación ansiosa de TensorFlow (~550 MB) y PyTorch (~350 MB) en perfiles estadísticos/tabulares y previniendo fallos `PermissionError` sobre `~/.keras/keras.json`.
+  - Protección de caché compartido en `app.py` (`_HealthyPipelineCache`) para no retener corridas con `exogenous_degraded=True` tras fallos transitorios de `mindicador.cl`, y alineación defensiva de vectores en `_build_forecast_figure`.
+
+---
+
 ## [3.1.0] - 2026-12-03
 
 Remediación integral y evolución arquitectónica **Fase 2 (Olas 1–4)** abarcando seguridad, concurrencia, rigor metodológico ML/DL (Enfoque A + Split Conformal), observabilidad, modularización y suite completa de pruebas en backend y frontend.

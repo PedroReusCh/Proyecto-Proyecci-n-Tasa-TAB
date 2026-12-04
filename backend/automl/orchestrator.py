@@ -7,6 +7,7 @@ import math
 import os
 import threading
 from datetime import datetime
+from typing import Optional
 
 import holidays
 import numpy as np
@@ -72,8 +73,11 @@ def _generate_chilean_business_days(last_date: pd.Timestamp, horizon: int) -> pd
     return pd.DatetimeIndex(dates)
 
 
-def _load_model_specs(has_exog_cols: bool) -> list[dict]:
-    """Carga perezosamente los módulos de modelos para evitar importar DL/Prophet en tiempo de import."""
+def _load_model_specs(
+    has_exog_cols: bool,
+    include_models: Optional[set[str]] = None,
+) -> list[dict]:
+    """Carga perezosamente los módulos de modelos evitando importar librerías no seleccionadas."""
     registry = [
         ("train_arima", "backend.models.statistical_models", "df" if has_exog_cols else "series"),
         ("train_prophet", "backend.models.prophet_model", "df"),
@@ -88,13 +92,35 @@ def _load_model_specs(has_exog_cols: bool) -> list[dict]:
         ("train_lstm_torch", "backend.models.lstm_torch", "df"),
         ("train_naive_persistence", "backend.models.statistical_models", "series"),
     ]
+    allowed: Optional[set[str]] = None
+    if include_models is not None:
+        allowed = {str(m).strip() for m in include_models if str(m).strip()}
+
     specs = []
     for attr_name, module_path, input_type in registry:
+        canonical_name = MODEL_DISPLAY_NAMES.get(attr_name, attr_name)
+        if allowed is not None and canonical_name not in allowed and attr_name not in allowed:
+            continue
+
         func = globals().get(attr_name)
         if func is None:
-            module = importlib.import_module(module_path)
-            func = getattr(module, attr_name)
+            try:
+                module = importlib.import_module(module_path)
+                func = getattr(module, attr_name)
+            except Exception as exc:
+                err_msg = f"Dependencia opcional no disponible ({module_path}): {exc}"
+
+                def _unavailable_model(*_args, _err=err_msg, _name=canonical_name, **_kwargs):
+                    return {"model_name": _name, "error": _err}
+
+                _unavailable_model.__name__ = attr_name
+                func = _unavailable_model
         specs.append({"func": func, "input_type": input_type})
+
+    if not specs:
+        raise ValueError(
+            "Ningún modelo en competencia coincide con el filtro solicitado; no es posible seleccionar un ganador."
+        )
     return specs
 
 
@@ -350,12 +376,26 @@ def _evaluate_conformal_intervals(
     return q_final, picp_95, winkler_score
 
 
+def _determine_dl_seed_flags(include_models: Optional[set[str]] = None) -> tuple[bool, bool]:
+    """Determina si el subconjunto de modelos requiere inicializar semillas de TensorFlow o PyTorch."""
+    if include_models is None:
+        return True, True
+    allowed = {str(m).strip() for m in include_models if str(m).strip()}
+    needs_tf = bool({"LSTM (Keras)", "train_lstm_keras"} & allowed)
+    needs_torch = bool(
+        {"LSTM (PyTorch)", "train_lstm_torch", "N-BEATS (NeuralForecast)", "train_nbeats"} & allowed
+    )
+    return needs_tf, needs_torch
+
+
 def run_automl_tournament(
     df_engineered: pd.DataFrame,
     horizon: int = 30,
     timeout: int = 300,
     log_callback=None,
     seed: int = 42,
+    include_models: Optional[set[str]] = None,
+    max_workers: Optional[int] = None,
 ) -> dict:
     """
     Ejecuta validación cruzada temporal Expanding-Window Walk-Forward CV sobre los 11 modelos,
@@ -364,7 +404,8 @@ def run_automl_tournament(
     """
     import concurrent.futures
 
-    set_global_seed(seed)
+    needs_tf, needs_torch = _determine_dl_seed_flags(include_models)
+    set_global_seed(seed, seed_tensorflow=needs_tf, seed_torch=needs_torch)
 
     n_total = len(df_engineered)
     h = int(horizon)
@@ -417,7 +458,12 @@ def run_automl_tournament(
             return {"model_name": name, "error": str(e)}
 
     has_exog_cols = any(c in df_engineered.columns for c in ("TPM", "IPC"))
-    model_specs = _load_model_specs(has_exog_cols)
+    model_specs = _load_model_specs(has_exog_cols, include_models=include_models)
+    effective_workers = (
+        max(1, min(int(max_workers), len(model_specs)))
+        if max_workers is not None
+        else max(1, len(model_specs))
+    )
 
     # Diccionario por nombre normalizado -> mapa fold_idx -> resultado
     fold_results_by_model: dict[str, dict[int, dict]] = {}
@@ -438,7 +484,7 @@ def run_automl_tournament(
             f"🔁 [Walk-Forward CV] Pliegue {fold_idx + 1}/{k_eff}: train={len(df_train_k)} filas, test={len(df_test_k)} filas."
         )
 
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(model_specs))
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers)
         timed_out = False
         try:
             future_to_name = {}

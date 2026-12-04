@@ -1,8 +1,10 @@
-# Proyecto Proyección Tasa TAB (`Tasa TAB AutoML Engine v3.1`)
+# Proyecto Proyección Tasa TAB (`Tasa TAB AutoML Engine v3.1.1`)
 
 El **Tasa TAB AutoML Engine** es una plataforma de Machine Learning y MLOps de grado financiero diseñada para automatizar la ingesta de datos, el análisis exploratorio y la proyección multi-horizonte de la Tasa Activa Bancaria (TAB UF 360 días) en Chile.
 
-Integra recolección automática de datos desde la *Chilean Benchmarks Facility* (CBF), variables macroeconómicas exógenas (`TPM` e `IPC` desde `mindicador.cl`), ingeniería de características estrictamente causal (**Enfoque A**), un torneo competitivo concurrente de **11 modelos predictivos + `Naive (Benchmark)`**, calibración empírica de intervalos al 95% mediante **Split Conformal** e interpretabilidad (*XAI*).
+Integra recolección automática de datos desde la *Chilean Benchmarks Facility* (CBF), variables macroeconómicas exógenas (`TPM` e `IPC` desde `mindicador.cl`), ingeniería de características estrictamente causal (**Enfoque A**), un torneo competitivo concurrente de **11 modelos predictivos + `Naive (Benchmark)`**, calibración empírica de intervalos al 95% mediante **Split Conformal**, interpretabilidad (*XAI*) y validación continua de cumplimiento y auditoría de mejores prácticas.
+
+🌐 **Despliegue Público en Streamlit Community Cloud:** [`https://proyeccion-tab-uf.streamlit.app/`](https://proyeccion-tab-uf.streamlit.app/) (`app.py`)
 
 ---
 
@@ -17,6 +19,7 @@ La plataforma desacopla el motor analítico en Python/FastAPI de la interfaz int
     * `cache_service.py`: `PipelineStateManager` sincronizado con `RLock`, buffer acotado de logs (`MAX_UI_LOGS = 500`) y caché inteligente por firma **SHA-256**.
     * `pipeline_service.py`: Orquestación de ingesta, EDA, features y torneo con exclusión mutua (`_training_lock`) y cola de reentrenamiento pendiente.
     * `watcher_service.py`: Vigilancia periódica en segundo plano de descargas locales e ingesta web CBF.
+    * `cloud_runner.py` y `compliance_service.py`: Ejecución optimizada en memoria para **Streamlit Community Cloud** (`app.py`) y auditoría programática de cumplimiento de mejores prácticas.
   * **`backend/data/` y `backend/utils/`:** Ingesta segura validada con `TabRowSchema`/`ExogenousRowSchema`, escrituras atómicas (`file_io.py`), descarga web anti-SSRF con `httpx` (`https` + `cbf.cl`), extracción concurrente de `TPM`/`IPC` y reproducibilidad (`PYTHONHASHSEED=42`).
   * **`backend/automl/orchestrator.py`:** *Expanding-Window Walk-Forward CV*, ejecución multihilo con timeout global, selección determinista por `mae`, calibración **Split Conformal**, XAI y reentrenamiento al 100% sobre días hábiles bancarios chilenos.
 * **Frontend (`frontend/` en React, Vite & Recharts):**
@@ -93,6 +96,12 @@ docker compose up --build
    npm --prefix frontend run dev
    ```
 
+### Opción 4: Ejecución Interactiva en Streamlit (Local y Streamlit Community Cloud)
+```powershell
+.\venv\Scripts\streamlit.exe run app.py
+```
+* **Despliegue en la Nube (`https://proyeccion-tab-uf.streamlit.app/`):** Configurado mediante `app.py`, `.streamlit/config.toml` (`headless = true`, `maxUploadSize = 10`, XSRF activo), `packages.txt` (`libgomp1`), `requirements.txt` con soporte multi-versión Python (`3.11`, `3.12`, `3.13`) y wheels CPU ligeros en Linux (`torch==2.15.0+cpu`, `tensorflow-cpu==2.22.0`), carga perezosa real sin importar TensorFlow/PyTorch en perfiles ligeros, exclusión mutua multi-sesión (`_streamlit_pipeline_lock`), caché inmune a corridas degradadas y auditoría automatizada de 25 controles (`compliance_service.py`) para operar con estabilidad bajo `1 GB RAM`.
+
 ---
 
 ## 🧪 Pruebas Automatizadas, Cobertura y Linting
@@ -129,7 +138,10 @@ Proyecto Proyección Tasa TAB/
 ├── docker-compose.yml         # Orquestación Backend + Frontend Nginx con /app/data
 ├── Dockerfile.backend         # Imagen Python 3.13-slim con usuario appuser y HEALTHCHECK
 ├── Dockerfile.frontend        # Build Node 22 + distribución Nginx
-├── requirements.txt           # Dependencias Python pineadas
+├── app.py                     # Aplicación interactiva Streamlit Cloud / Local + Auditoría
+├── packages.txt               # Dependencias de sistema Linux para Streamlit Cloud (libgomp1)
+├── .streamlit/config.toml     # Configuración segura headless para Streamlit Community Cloud
+├── requirements.txt           # Dependencias Python pineadas (multi-Python + CPU Linux)
 ├── run_tests.py               # Ejecutor de pruebas en entorno aislado
 ├── backend/
 │   ├── config.py              # Configuración 12-Factor (Settings) y logging con run_id
